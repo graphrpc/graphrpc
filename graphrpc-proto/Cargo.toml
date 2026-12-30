@@ -1,0 +1,31 @@
+[package]
+name = "graphrpc-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/graphrpc-proto"
+description = "Sans-I/O protocol state machine and wire framing for GraphRPC."
+keywords = ["rpc", "graphql", "protocol", "sans-io", "no-std"]
+categories = ["network-programming", "no-std", "no-std::no-alloc"]
+publish = false
+
+# The tiers. With no feature the crate is `no_std` and allocates nothing; `alloc` adds the heap
+# types and `std` the standard library, and the two are independent: `std` does not imply `alloc`.
+# All four combinations are valid builds. A feature for an optional dependency turns that
+# dependency on and nothing else (`x = ["dep:x"]`), and each tier forwards to it weakly
+# (`std = ["x?/std"]`, `alloc = ["x?/alloc"]`).
+[features]
+default = ["std"]
+std = []
+alloc = []
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
