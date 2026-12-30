@@ -1,18 +1,8 @@
 name: macOS
 
+# Manual (`workflow_dispatch`) only while this repository is private; re-enable push/PR triggers
+# once public.
 on:
-  push:
-    branches:
-      - next
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - '**.txt'
-  pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - '**.txt'
   workflow_dispatch:
 
 concurrency:

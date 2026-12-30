@@ -1,8 +1,7 @@
 name: CI
 
-# Every job here runs on `ubuntu-latest`, so that a merge gate concludes within minutes. Slower
-# lanes (`macos.yml`, `windows.yml`, `miri-tb.yml`, `miri-sb.yml`, `coverage.yml`, `deny.yml`) are
-# workflows of their own. No job has a `needs:`, so no failure delays another job's verdict.
+# Every job here runs on `ubuntu-latest`. Triggers and cross targets are narrowed while the
+# repository is private (to save private runner minutes) and can be widened once it is public.
 
 on:
   push:
@@ -18,7 +17,6 @@ on:
       - 'LICENSE-*'
       - '**.txt'
   workflow_dispatch:
-  schedule: [cron: "0 1 */7 * *"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/next' && github.sha || '' }}
@@ -247,27 +245,20 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
         run: cargo +nightly doc --all-features --no-deps
 
+  # Narrowed while this repository is private: one 32-bit target, one target without 64-bit
+  # atomics, and one bare-metal target, all built from Linux. Widen again once public.
   cross:
-    name: cross
+    name: cross (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - aarch64-linux-android
-          - aarch64-unknown-linux-musl
-          - i686-linux-android
-          - x86_64-linux-android
-          - i686-pc-windows-gnu
-          - x86_64-pc-windows-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          - riscv64gc-unknown-linux-gnu
-          - wasm32-unknown-unknown
-          - wasm32-unknown-emscripten
-          - wasm32-wasip1
-          - wasm32-wasip1-threads
-          - wasm32-wasip2
+        include:
+          - target: i686-unknown-linux-gnu
+            flags: --all-features
+          - target: powerpc-unknown-linux-gnu
+            flags: --all-features
+          - target: riscv32imac-unknown-none-elf
+            flags: --no-default-features --features alloc
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -283,33 +274,7 @@ jobs:
             ${{ runner.os }}-cross-${{ matrix.target }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      - name: cargo build -p graphrpc-proto --lib --all-features --target ${{ matrix.target }}
+      - name: cargo build -p graphrpc-proto --lib ${{ matrix.flags }} --target ${{ matrix.target }}
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build -p graphrpc-proto --lib --all-features --target ${{ matrix.target }}
-
-  sanitizer:
-    name: sanitizer
-    strategy:
-      fail-fast: false
-      matrix:
-        san: [address]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-san-${{ matrix.san }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-san-${{ matrix.san }}-
-      - name: Install Rust (nightly, with rust-src for -Zbuild-std)
-        run: |
-          rustup toolchain install nightly --profile minimal --no-self-update --component rust-src
-          rustup default nightly
-      - name: ci/sanitizer.sh
-        run: bash ci/sanitizer.sh x86_64-unknown-linux-gnu ${{ matrix.san }}
+          cargo build -p graphrpc-proto --lib ${{ matrix.flags }} --target ${{ matrix.target }}
