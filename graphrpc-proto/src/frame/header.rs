@@ -29,26 +29,46 @@ pub struct Header {
 }
 
 impl Header {
-  /// Maximum wire length in octets of any encoded [`Header`] (`1` kind octet + one 62-bit number
-  /// varint + one `u32` length varint = 15 octets).
+  /// Maximum wire length in octets of a frame header (`1` kind octet + one 62-bit number varint +
+  /// one `u32` length varint = 15 octets).
+  ///
+  /// Every legal constructed [`Header`] (`length <= MAX_BODY`) encodes in at most 13 octets; 15
+  /// octets is the full wire bound buffered before [`Header::read`] rejects an over-limit `u32`
+  /// length varint.
   pub const MAX_LEN: usize = 1 + MAX_NUMBER_VARINT_LEN + MAX_U32_VARINT_LEN;
 
   /// Creates a [`Form::Pipe`] header carrying `kind`, raw `number`, and body `length`.
-  pub const fn pipe(kind: Kind, number: RawNumber, length: u32) -> Self {
-    Self {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FrameError::TooLong`] if `length > MAX_BODY` (16 KiB).
+  pub const fn pipe(kind: Kind, number: RawNumber, length: u32) -> Result<Self, FrameError> {
+    if length > MAX_BODY {
+      return Err(FrameError::TooLong);
+    }
+
+    Ok(Self {
       kind,
       number: Some(number),
       length,
-    }
+    })
   }
 
   /// Creates a [`Form::Stream`] header carrying `kind` and body `length`.
-  pub const fn stream(kind: Kind, length: u32) -> Self {
-    Self {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FrameError::TooLong`] if `length > MAX_BODY` (16 KiB).
+  pub const fn stream(kind: Kind, length: u32) -> Result<Self, FrameError> {
+    if length > MAX_BODY {
+      return Err(FrameError::TooLong);
+    }
+
+    Ok(Self {
       kind,
       number: None,
       length,
-    }
+    })
   }
 
   /// Returns the frame [`Kind`].

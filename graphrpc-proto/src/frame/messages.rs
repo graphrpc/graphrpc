@@ -1,6 +1,6 @@
 //! Packing and unpacking whole frames in WebSocket messages of at most 32 KiB.
 
-use super::{Form, FrameError, Header, MAX_BODY};
+use super::{Form, FrameError, Header};
 
 /// Maximum length in octets of a single WebSocket message carrying frames (32 KiB).
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024;
@@ -45,16 +45,11 @@ impl Messages<'_> {
   ///
   /// - [`FrameError::InvalidBody`] if `header` is not [`Form::Pipe`] or `body.len()` does not
   ///   match `header.length()`.
-  /// - [`FrameError::TooLong`] if `header.length() > MAX_BODY` (16 KiB).
   /// - [`FrameError::MessageTooLong`] if the single frame exceeds the message capacity (at most
   ///   32 KiB).
   pub fn push(&mut self, header: Header, body: &[u8]) -> Result<PackStatus, FrameError> {
     if header.form() != Form::Pipe || body.len() != header.length() as usize {
       return Err(FrameError::InvalidBody);
-    }
-
-    if header.length() > MAX_BODY {
-      return Err(FrameError::TooLong);
     }
 
     let header_len = header.encoded_len();

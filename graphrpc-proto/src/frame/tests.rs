@@ -196,6 +196,15 @@ fn pipe_preface_round_trip_and_early_rejection() {
   );
 }
 
+fn encode_raw_header(kind: Kind, number: Option<RawNumber>, length: u32) -> Vec<u8> {
+  let mut out = vec![kind.to_raw()];
+  if let Some(num) = number {
+    out.extend_from_slice(&encode_u64_minimal(num.get()));
+  }
+  out.extend_from_slice(&encode_u64_minimal(length as u64));
+  out
+}
+
 #[test]
 fn header_max_len_matches_worst_case_encoding_and_fits_in_message() {
   assert_eq!(NUMBER_BITS, 62);
@@ -206,11 +215,48 @@ fn header_max_len_matches_worst_case_encoding_and_fits_in_message() {
     Err(FrameError::VarintOverflow)
   );
 
-  let worst = Header::pipe(Kind::Away, RawNumber::MAX, u32::MAX);
+  // Constructors accept MAX_BODY (16,384) and refuse anything beyond it for both forms.
+  let at_limit_pipe = Header::pipe(Kind::Away, RawNumber::MAX, MAX_BODY).expect("at limit pipe");
+  let at_limit_stream = Header::stream(Kind::Away, MAX_BODY).expect("at limit stream");
+  assert_eq!(at_limit_pipe.length(), MAX_BODY);
+  assert_eq!(at_limit_stream.length(), MAX_BODY);
+  assert_eq!(
+    Header::pipe(Kind::Away, RawNumber::MAX, MAX_BODY + 1),
+    Err(FrameError::TooLong)
+  );
+  assert_eq!(
+    Header::pipe(Kind::Away, RawNumber::MAX, u32::MAX),
+    Err(FrameError::TooLong)
+  );
+  assert_eq!(
+    Header::stream(Kind::Away, MAX_BODY + 1),
+    Err(FrameError::TooLong)
+  );
+  assert_eq!(
+    Header::stream(Kind::Away, u32::MAX),
+    Err(FrameError::TooLong)
+  );
+
   let mut buf = [0u8; Header::MAX_LEN];
-  let written = worst.write(&mut buf);
-  assert_eq!(written, Header::MAX_LEN);
-  assert_eq!(worst.encoded_len(), Header::MAX_LEN);
+  let written = at_limit_pipe.write(&mut buf);
+  assert_eq!(written, at_limit_pipe.encoded_len());
+  assert_eq!(
+    written,
+    1 + MAX_NUMBER_VARINT_LEN + varint::encoded_len_u32(MAX_BODY)
+  );
+  assert!(written <= Header::MAX_LEN);
+  assert_eq!(
+    Header::read(&buf[..written], Form::Pipe),
+    Ok(Some((at_limit_pipe, written)))
+  );
+
+  let stream_written = at_limit_stream.write(&mut buf);
+  assert_eq!(stream_written, at_limit_stream.encoded_len());
+  assert_eq!(
+    Header::read(&buf[..stream_written], Form::Stream),
+    Ok(Some((at_limit_stream, stream_written)))
+  );
+
   assert_eq!(
     Header::MAX_LEN,
     1 + MAX_NUMBER_VARINT_LEN + MAX_U32_VARINT_LEN
@@ -222,13 +268,15 @@ fn header_max_len_matches_worst_case_encoding_and_fits_in_message() {
     assert!(Header::MAX_LEN + (MAX_BODY as usize) <= MAX_MESSAGE_LEN);
   }
 
-  // Every strict prefix of an over-limit header yields Ok(None); once complete it fails with
-  // TooLong without reading any body octets.
-  for cut in 0..written {
-    assert_eq!(Header::read(&buf[..cut], Form::Pipe), Ok(None));
+  // Raw worst-case 15-octet wire header (with u32::MAX length): every strict prefix yields
+  // Ok(None), and once complete it fails with TooLong without reading any body octets.
+  let raw_worst = encode_raw_header(Kind::Away, Some(RawNumber::MAX), u32::MAX);
+  assert_eq!(raw_worst.len(), Header::MAX_LEN);
+  for cut in 0..raw_worst.len() {
+    assert_eq!(Header::read(&raw_worst[..cut], Form::Pipe), Ok(None));
   }
   assert_eq!(
-    Header::read(&buf[..written], Form::Pipe),
+    Header::read(&raw_worst, Form::Pipe),
     Err(FrameError::TooLong)
   );
 }
@@ -242,7 +290,7 @@ fn header_round_trip_all_kinds_both_forms_and_varint_borders() {
   for kind in kinds {
     for &length in &VALID_BODY_LEN_BORDERS {
       // Stream form (no number).
-      let header = Header::stream(kind, length);
+      let header = Header::stream(kind, length).unwrap();
       assert_eq!(header.form(), Form::Stream);
       assert_eq!(header.kind(), kind);
       assert_eq!(header.number(), None);
@@ -276,7 +324,7 @@ fn header_round_trip_all_kinds_both_forms_and_varint_borders() {
       // Pipe form across all 62-bit varint border numbers.
       for &number in &NUMBER_BORDERS {
         let raw_num = RawNumber::new(number).unwrap();
-        let header = Header::pipe(kind, raw_num, length);
+        let header = Header::pipe(kind, raw_num, length).unwrap();
         assert_eq!(header.form(), Form::Pipe);
         assert_eq!(header.kind(), kind);
         assert_eq!(header.number(), Some(raw_num));
@@ -299,27 +347,30 @@ fn header_round_trip_all_kinds_both_forms_and_varint_borders() {
       }
     }
 
-    // Lengths above MAX_BODY return Ok(None) on every cut and Err(TooLong) once complete.
+    // Lengths above MAX_BODY are rejected by constructors, and raw wire headers return Ok(None)
+    // on every cut and Err(TooLong) once complete.
     for &length in &OVER_BODY_LEN_BORDERS {
-      let mut buf = [0u8; Header::MAX_LEN];
-
-      let stream_hdr = Header::stream(kind, length);
-      let written = stream_hdr.write(&mut buf);
-      for cut in 0..written {
-        assert_eq!(Header::read(&buf[..cut], Form::Stream), Ok(None));
-      }
+      assert_eq!(Header::stream(kind, length), Err(FrameError::TooLong));
       assert_eq!(
-        Header::read(&buf[..written], Form::Stream),
+        Header::pipe(kind, RawNumber::MAX, length),
         Err(FrameError::TooLong)
       );
 
-      let pipe_hdr = Header::pipe(kind, RawNumber::MAX, length);
-      let written = pipe_hdr.write(&mut buf);
-      for cut in 0..written {
-        assert_eq!(Header::read(&buf[..cut], Form::Pipe), Ok(None));
+      let raw_stream = encode_raw_header(kind, None, length);
+      for cut in 0..raw_stream.len() {
+        assert_eq!(Header::read(&raw_stream[..cut], Form::Stream), Ok(None));
       }
       assert_eq!(
-        Header::read(&buf[..written], Form::Pipe),
+        Header::read(&raw_stream, Form::Stream),
+        Err(FrameError::TooLong)
+      );
+
+      let raw_pipe = encode_raw_header(kind, Some(RawNumber::MAX), length);
+      for cut in 0..raw_pipe.len() {
+        assert_eq!(Header::read(&raw_pipe[..cut], Form::Pipe), Ok(None));
+      }
+      assert_eq!(
+        Header::read(&raw_pipe, Form::Pipe),
         Err(FrameError::TooLong)
       );
     }
@@ -346,7 +397,7 @@ fn topic_type_and_event_headers_accept_any_62bit_number() {
     (Kind::Topic, MAX_NUMBER),
   ] {
     let topic = Topic::new(raw).unwrap();
-    let header = Header::pipe(kind, topic.raw(), 12);
+    let header = Header::pipe(kind, topic.raw(), 12).unwrap();
     let n = header.write(&mut buf);
     let parsed = Header::read(&buf[..n], Form::Pipe).unwrap().unwrap();
     assert_eq!(parsed, (header, n));
@@ -508,34 +559,46 @@ fn header_enforces_fixed_16kib_max_body_including_unknown_kinds() {
 
   let mut buf = [0u8; Header::MAX_LEN];
 
-  let at_limit = Header::pipe(Kind::Item, RawNumber::new(2).unwrap(), MAX_BODY);
+  let at_limit = Header::pipe(Kind::Item, RawNumber::new(2).unwrap(), MAX_BODY).unwrap();
   let len = at_limit.write(&mut buf);
   assert_eq!(
     Header::read(&buf[..len], Form::Pipe),
     Ok(Some((at_limit, len)))
   );
 
-  // One octet over MAX_BODY fails immediately without needing any body octets.
-  let over_limit = Header::pipe(Kind::Item, RawNumber::new(2).unwrap(), MAX_BODY + 1);
-  let len = over_limit.write(&mut buf);
+  // Constructors reject MAX_BODY + 1 for both forms.
   assert_eq!(
-    Header::read(&buf[..len], Form::Pipe),
+    Header::pipe(Kind::Item, RawNumber::new(2).unwrap(), MAX_BODY + 1),
+    Err(FrameError::TooLong)
+  );
+  assert_eq!(
+    Header::stream(Kind::Item, MAX_BODY + 1),
+    Err(FrameError::TooLong)
+  );
+
+  // Raw wire header one octet over MAX_BODY fails immediately without needing any body octets.
+  let over_limit = encode_raw_header(Kind::Item, Some(RawNumber::new(2).unwrap()), MAX_BODY + 1);
+  assert_eq!(
+    Header::read(&over_limit, Form::Pipe),
     Err(FrameError::TooLong)
   );
 
   // Unknown ignorable kinds are also bounded by MAX_BODY.
   let unknown = Kind::Unknown(UnknownKind::new(0x92).unwrap());
-  let unknown_ok = Header::stream(unknown, MAX_BODY);
+  let unknown_ok = Header::stream(unknown, MAX_BODY).unwrap();
   let len = unknown_ok.write(&mut buf);
   assert_eq!(
     Header::read(&buf[..len], Form::Stream),
     Ok(Some((unknown_ok, len)))
   );
-
-  let unknown_over = Header::pipe(unknown, RawNumber::new(2).unwrap(), MAX_BODY + 1);
-  let len = unknown_over.write(&mut buf);
   assert_eq!(
-    Header::read(&buf[..len], Form::Pipe),
+    Header::pipe(unknown, RawNumber::new(2).unwrap(), MAX_BODY + 1),
+    Err(FrameError::TooLong)
+  );
+
+  let unknown_over = encode_raw_header(unknown, Some(RawNumber::new(2).unwrap()), MAX_BODY + 1);
+  assert_eq!(
+    Header::read(&unknown_over, Form::Pipe),
     Err(FrameError::TooLong)
   );
 }
@@ -924,9 +987,9 @@ fn messages_pack_and_read_whole_frames_under_32kib() {
   assert!(packer.is_empty());
   assert_eq!(packer.remaining(), MAX_MESSAGE_LEN);
 
-  let h1 = Header::pipe(Kind::Open, RawNumber::new(2).unwrap(), 5);
-  let h2 = Header::pipe(Kind::ItemLast, RawNumber::new(2).unwrap(), MAX_BODY);
-  let h3 = Header::pipe(Kind::Item, RawNumber::new(4).unwrap(), MAX_BODY);
+  let h1 = Header::pipe(Kind::Open, RawNumber::new(2).unwrap(), 5).unwrap();
+  let h2 = Header::pipe(Kind::ItemLast, RawNumber::new(2).unwrap(), MAX_BODY).unwrap();
+  let h3 = Header::pipe(Kind::Item, RawNumber::new(4).unwrap(), MAX_BODY).unwrap();
   let body1 = b"hello";
   let body2 = vec![0x22u8; MAX_BODY as usize];
   let body3 = vec![0x33u8; MAX_BODY as usize];
@@ -951,24 +1014,15 @@ fn messages_pack_and_read_whole_frames_under_32kib() {
   assert_eq!(packer.push(h3, &body3), Ok(PackStatus::Added));
 
   assert_eq!(
-    packer.push(Header::stream(Kind::End, 0), &[]),
+    packer.push(Header::stream(Kind::End, 0).unwrap(), &[]),
     Err(FrameError::InvalidBody)
   );
   assert_eq!(
     packer.push(
-      Header::pipe(Kind::Item, RawNumber::new(6).unwrap(), 4),
+      Header::pipe(Kind::Item, RawNumber::new(6).unwrap(), 4).unwrap(),
       b"ab"
     ),
     Err(FrameError::InvalidBody)
-  );
-  // Frames exceeding MAX_BODY are rejected by Messages::push.
-  let over_body = vec![0x44u8; (MAX_BODY + 1) as usize];
-  assert_eq!(
-    packer.push(
-      Header::pipe(Kind::Item, RawNumber::new(6).unwrap(), MAX_BODY + 1),
-      &over_body
-    ),
-    Err(FrameError::TooLong)
   );
 
   let too_big = vec![0u8; MAX_MESSAGE_LEN + 1];
@@ -980,7 +1034,7 @@ fn messages_pack_and_read_whole_frames_under_32kib() {
   let mut small_packer = Messages::new(&mut small_buf);
   assert_eq!(
     small_packer.push(
-      Header::pipe(Kind::Item, RawNumber::new(2).unwrap(), 10),
+      Header::pipe(Kind::Item, RawNumber::new(2).unwrap(), 10).unwrap(),
       &[0u8; 10]
     ),
     Err(FrameError::MessageTooLong)
