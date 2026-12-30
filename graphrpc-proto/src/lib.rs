@@ -22,6 +22,7 @@ extern crate alloc as std;
 extern crate std;
 
 pub mod frame;
+pub mod record;
 
 #[cfg(test)]
 mod tests;

@@ -9,7 +9,7 @@ mod messages;
 mod number;
 mod pieces;
 mod preface;
-mod varint;
+pub(crate) mod varint;
 
 pub use body::{Away, End, Ping, Pong, Room, Stop, TopicBody, TopicLost};
 pub use error::FrameError;
