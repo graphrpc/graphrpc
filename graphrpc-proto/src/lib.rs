@@ -15,14 +15,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-// Heap code spells types through `std::`; without `std`, that name aliases `alloc`. Allowed
-// because a build checks one feature combination at a time and may have no heap code yet.
 #[cfg(all(not(feature = "std"), not(test), feature = "alloc"))]
-#[allow(unused_extern_crates)]
 extern crate alloc as std;
 
 #[cfg(any(feature = "std", test))]
 extern crate std;
+
+pub mod frame;
 
 #[cfg(test)]
 mod tests;
