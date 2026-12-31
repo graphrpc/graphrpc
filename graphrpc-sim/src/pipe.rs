@@ -9,6 +9,10 @@ use crate::{
   EndReason, EndStatus, EndTrace, Input, InputNeed, InputTrace, Instant, Left, Machine, MemoryGate,
   OutputNeed, OutputTrace, PipeBreakTrace, ProgramAction, ProgramTrace, ReadPauseTrace, Rng, Side,
   SimError, SimErrorKind, SimReport, TimeJumpTrace, Took, TraceEvent, TraceKind,
+  rules::{
+    DoneActivity, Obligations, alloc_scratch, draw_program_action, duration_from_nanos_u128,
+    guard_done, owed_reason, random_duration,
+  },
 };
 
 /// Configuration for [`PipeSim`].
@@ -271,7 +275,7 @@ impl Direction {
     let send_done = if let Some(rate) = config.rate_bytes_per_sec {
       let start = now.max(self.wire_free_at);
       let nanos = ((bytes.len() as u128) * 1_000_000_000).div_ceil(rate as u128);
-      let dur = Duration::from_nanos(nanos.min(u64::MAX as u128) as u64);
+      let dur = duration_from_nanos_u128(nanos);
       let done = start.saturating_add(dur);
       self.wire_free_at = done;
       done
@@ -327,6 +331,7 @@ impl Direction {
   fn can_deliver_eof(&self, now: Instant) -> bool {
     self.sender_closed
       && !self.eof_delivered
+      && !self.receiver_paused
       && !self.receiver_input_closed
       && self.in_flight.is_empty()
       && self.ready.is_empty()
@@ -337,8 +342,20 @@ impl Direction {
     self.eof_delivered || (self.sender_closed && self.receiver_input_closed)
   }
 
-  fn has_undelivered(&self) -> bool {
-    !self.receiver_input_closed && (!self.ready.is_empty() || !self.in_flight.is_empty())
+  fn has_in_flight(&self) -> bool {
+    !self.receiver_input_closed && !self.in_flight.is_empty()
+  }
+
+  fn has_ready(&self) -> bool {
+    !self.receiver_input_closed && !self.ready.is_empty()
+  }
+
+  fn has_pending_eof(&self) -> bool {
+    self.sender_closed && !self.eof_delivered && !self.receiver_input_closed
+  }
+
+  fn is_paused_blocking(&self) -> bool {
+    self.receiver_paused && !self.eof_delivered && !self.receiver_input_closed
   }
 
   fn next_wakeup(&self, now: Instant, max_chunk: usize) -> Option<Instant> {
@@ -367,6 +384,12 @@ impl Direction {
     }
 
     best
+  }
+
+  fn drop_in_flight(&mut self) {
+    self.in_flight.clear();
+    self.in_flight_bytes = 0;
+    self.read_paused_until = None;
   }
 
   fn clear(&mut self) {
@@ -462,8 +485,28 @@ impl PipeSim {
     let mut pipe_broken = false;
     let mut break_armed_at: Option<u64> = None;
 
-    let mut room_buf = vec![0u8; config.max_write_room];
-    let mut input_buf = vec![0u8; config.max_chunk];
+    let mut room_buf = alloc_scratch(config.max_write_room).map_err(|detail| {
+      SimError::with_detail(
+        SimErrorKind::InvalidProgress,
+        seed,
+        now,
+        0,
+        detail,
+        Vec::new(),
+      )
+    })?;
+    let mut input_buf = alloc_scratch(config.max_chunk).map_err(|detail| {
+      SimError::with_detail(
+        SimErrorKind::InvalidProgress,
+        seed,
+        now,
+        0,
+        detail,
+        Vec::new(),
+      )
+    })?;
+    let max_write_cap = room_buf.len();
+    let max_chunk_cap = input_buf.len();
     let mut actions = Vec::with_capacity(12);
 
     if config.break_after_octets == Some(0) {
@@ -494,8 +537,8 @@ impl PipeSim {
         && s2c.ready.is_empty()
       {
         pipe_broken = true;
-        c2s.clear();
-        s2c.clear();
+        c2s.drop_in_flight();
+        s2c.drop_in_flight();
         trace.push(TraceEvent::new(
           now,
           None,
@@ -503,25 +546,55 @@ impl PipeSim {
         ));
       }
 
+      // Rule 2: once a peer has returned `EndStatus::Done`, it is asked nothing and may do
+      // nothing further.
+      guard_done(
+        client_end_done,
+        Side::Client,
+        DoneActivity {
+          has_due: client.due().is_some(),
+          can_program_step: client.can_program_step(),
+          ..DoneActivity::default()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
+      guard_done(
+        server_end_done,
+        Side::Server,
+        DoneActivity {
+          has_due: server.due().is_some(),
+          can_program_step: server.can_program_step(),
+          ..DoneActivity::default()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
+
       actions.clear();
 
-      if client.due().is_some_and(|t| t.into() <= now) {
+      if !client_end_done && client.due().is_some_and(|t| t.into() <= now) {
         actions.push(PipeAction::RunClient);
       }
 
-      if server.due().is_some_and(|t| t.into() <= now) {
+      if !server_end_done && server.due().is_some_and(|t| t.into() <= now) {
         actions.push(PipeAction::RunServer);
       }
 
-      if client.can_program_step() && client_prog_paused_until.is_none() {
+      if !client_end_done && client.can_program_step() && client_prog_paused_until.is_none() {
         actions.push(PipeAction::ProgramClient);
       }
 
-      if server.can_program_step() && server_prog_paused_until.is_none() {
+      if !server_end_done && server.can_program_step() && server_prog_paused_until.is_none() {
         actions.push(PipeAction::ProgramServer);
       }
 
       if !pipe_broken
+        && !client_end_done
         && break_armed_at.is_none()
         && !c2s.sender_closed
         && !client_output_idle
@@ -531,6 +604,7 @@ impl PipeSim {
       }
 
       if !pipe_broken
+        && !server_end_done
         && break_armed_at.is_none()
         && !s2c.sender_closed
         && !server_output_idle
@@ -539,15 +613,15 @@ impl PipeSim {
         actions.push(PipeAction::OutputServer);
       }
 
-      if !pipe_broken && s2c.can_read_bytes(now, config.max_chunk) {
+      if !client_end_done && s2c.can_read_bytes(now, max_chunk_cap) {
         actions.push(PipeAction::InputClient);
-      } else if !pipe_broken && s2c.can_deliver_eof(now) {
+      } else if !pipe_broken && !client_end_done && s2c.can_deliver_eof(now) {
         actions.push(PipeAction::HalfCloseClient);
       }
 
-      if !pipe_broken && c2s.can_read_bytes(now, config.max_chunk) {
+      if !server_end_done && c2s.can_read_bytes(now, max_chunk_cap) {
         actions.push(PipeAction::InputServer);
-      } else if !pipe_broken && c2s.can_deliver_eof(now) {
+      } else if !pipe_broken && !server_end_done && c2s.can_deliver_eof(now) {
         actions.push(PipeAction::HalfCloseServer);
       }
 
@@ -560,11 +634,17 @@ impl PipeSim {
       };
 
       if let Some(reason) = end_reason {
-        if !client_end_done && (!client_end_pending || client_end_retry_ready) {
+        if !client_end_done
+          && !s2c.can_read_bytes(now, max_chunk_cap)
+          && (!client_end_pending || client_end_retry_ready)
+        {
           actions.push(PipeAction::EndClient(reason));
         }
 
-        if !server_end_done && (!server_end_pending || server_end_retry_ready) {
+        if !server_end_done
+          && !c2s.can_read_bytes(now, max_chunk_cap)
+          && (!server_end_pending || server_end_retry_ready)
+        {
           actions.push(PipeAction::EndServer(reason));
         }
       }
@@ -581,29 +661,31 @@ impl PipeSim {
         };
 
         if !pipe_broken {
-          if let Some(t) = c2s.next_wakeup(now, config.max_chunk) {
+          if !server_end_done && let Some(t) = c2s.next_wakeup(now, max_chunk_cap) {
             consider(t);
           }
-          if let Some(t) = s2c.next_wakeup(now, config.max_chunk) {
+          if !client_end_done && let Some(t) = s2c.next_wakeup(now, max_chunk_cap) {
             consider(t);
           }
         }
 
-        if client.can_program_step()
+        if !client_end_done
+          && client.can_program_step()
           && let Some(t) = client_prog_paused_until
         {
           consider(t);
         }
-        if server.can_program_step()
+        if !server_end_done
+          && server.can_program_step()
           && let Some(t) = server_prog_paused_until
         {
           consider(t);
         }
 
-        if let Some(t) = client.due() {
+        if !client_end_done && let Some(t) = client.due() {
           consider(t.into());
         }
-        if let Some(t) = server.due() {
+        if !server_end_done && let Some(t) = server.due() {
           consider(t.into());
         }
 
@@ -611,6 +693,7 @@ impl PipeSim {
           if steps >= config.max_steps {
             return Err(SimError::new(
               SimErrorKind::StepLimitExceeded,
+              seed,
               now,
               steps,
               trace,
@@ -626,12 +709,14 @@ impl PipeSim {
           continue;
         }
 
+        // At a break, only octets still in flight are lost; octets that already arrived in
+        // `ready` stay there so they must either be taken or reported as a hang.
         if let Some(at_octet) = break_armed_at
           && !pipe_broken
         {
           pipe_broken = true;
-          c2s.clear();
-          s2c.clear();
+          c2s.drop_in_flight();
+          s2c.drop_in_flight();
           trace.push(TraceEvent::new(
             now,
             None,
@@ -640,15 +725,32 @@ impl PipeSim {
           continue;
         }
 
-        let octets_left = !pipe_broken && (c2s.has_undelivered() || s2c.has_undelivered());
+        let obligations = Obligations {
+          client_owed: client.is_owed(),
+          server_owed: server.is_owed(),
+          client_end_done,
+          server_end_done,
+          client_end_pending,
+          server_end_pending,
+          client_paused: s2c.is_paused_blocking() && (!pipe_broken || s2c.has_ready()),
+          server_paused: c2s.is_paused_blocking() && (!pipe_broken || c2s.has_ready()),
+          octets_in_flight: !pipe_broken && (c2s.has_in_flight() || s2c.has_in_flight()),
+          octets_ready: c2s.has_ready() || s2c.has_ready(),
+          border_pending: false,
+          eof_pending: !pipe_broken && (c2s.has_pending_eof() || s2c.has_pending_eof()),
+          blocked_streams: false,
+          signals_pending: false,
+        };
 
-        if client.is_owed()
-          || server.is_owed()
-          || octets_left
-          || client_end_pending
-          || server_end_pending
-        {
-          return Err(SimError::new(SimErrorKind::Hang, now, steps, trace));
+        if let Some(why) = owed_reason(&obligations) {
+          return Err(SimError::with_detail(
+            SimErrorKind::Hang,
+            seed,
+            now,
+            steps,
+            why,
+            trace,
+          ));
         }
 
         return Ok(SimReport::new(
@@ -663,6 +765,7 @@ impl PipeSim {
       if steps >= config.max_steps {
         return Err(SimError::new(
           SimErrorKind::StepLimitExceeded,
+          seed,
           now,
           steps,
           trace,
@@ -731,19 +834,19 @@ impl PipeSim {
           ));
         }
         PipeAction::OutputClient => {
-          let max_cap = config
-            .max_write_room
-            .min(c2s.remaining_capacity(config.max_held));
+          let max_cap = max_write_cap.min(c2s.remaining_capacity(config.max_held));
           let cap = rng.range_usize(1, max_cap);
           let left: Left = {
             let mut room = C::Room::from(&mut room_buf[..cap]);
             client.output(C::Instant::from(now), &mut room).into()
           };
           if left.written() > cap {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "client output exceeded room capacity",
               trace,
             ));
           }
@@ -779,19 +882,19 @@ impl PipeSim {
           ));
         }
         PipeAction::OutputServer => {
-          let max_cap = config
-            .max_write_room
-            .min(s2c.remaining_capacity(config.max_held));
+          let max_cap = max_write_cap.min(s2c.remaining_capacity(config.max_held));
           let cap = rng.range_usize(1, max_cap);
           let left: Left = {
             let mut room = S::Room::from(&mut room_buf[..cap]);
             server.output(S::Instant::from(now), &mut room).into()
           };
           if left.written() > cap {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "server output exceeded room capacity",
               trace,
             ));
           }
@@ -827,7 +930,7 @@ impl PipeSim {
           ));
         }
         PipeAction::InputClient => {
-          let max_offer = s2c.ready.len().min(config.max_chunk);
+          let max_offer = s2c.ready.len().min(max_chunk_cap);
           let min_offer = s2c.min_offer_needed.max(1);
           let offer_len = rng.range_usize(min_offer, max_offer);
           for (dst, src) in input_buf[..offer_len]
@@ -843,10 +946,12 @@ impl PipeSim {
             )
             .into();
           if took.taken() > offer_len {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "client input consumed more octets than offered",
               trace,
             ));
           }
@@ -890,7 +995,7 @@ impl PipeSim {
           }
         }
         PipeAction::InputServer => {
-          let max_offer = c2s.ready.len().min(config.max_chunk);
+          let max_offer = c2s.ready.len().min(max_chunk_cap);
           let min_offer = c2s.min_offer_needed.max(1);
           let offer_len = rng.range_usize(min_offer, max_offer);
           for (dst, src) in input_buf[..offer_len]
@@ -906,10 +1011,12 @@ impl PipeSim {
             )
             .into();
           if took.taken() > offer_len {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "server input consumed more octets than offered",
               trace,
             ));
           }
@@ -953,7 +1060,17 @@ impl PipeSim {
           }
         }
         PipeAction::HalfCloseClient => {
-          let _ = client.input(C::Instant::from(now), Input::End);
+          let took: Took = client.input(C::Instant::from(now), Input::End).into();
+          if took.taken() > 0 {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              "client reported consuming octets on Input::End",
+              trace,
+            ));
+          }
           s2c.eof_delivered = true;
           client_output_idle = false;
           trace.push(TraceEvent::new(
@@ -963,7 +1080,17 @@ impl PipeSim {
           ));
         }
         PipeAction::HalfCloseServer => {
-          let _ = server.input(S::Instant::from(now), Input::End);
+          let took: Took = server.input(S::Instant::from(now), Input::End).into();
+          if took.taken() > 0 {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              "server reported consuming octets on Input::End",
+              trace,
+            ));
+          }
           c2s.eof_delivered = true;
           server_output_idle = false;
           trace.push(TraceEvent::new(
@@ -1019,23 +1146,4 @@ impl PipeSim {
       }
     }
   }
-}
-
-pub(crate) fn draw_program_action(rng: &mut Rng) -> ProgramAction {
-  match rng.next_u64() % 4 {
-    0 => ProgramAction::Take,
-    1 => ProgramAction::Give,
-    2 => ProgramAction::Stop,
-    _ => ProgramAction::Idle,
-  }
-}
-
-pub(crate) fn random_duration(rng: &mut Rng, min: Duration, max: Duration) -> Duration {
-  if max <= min {
-    return min;
-  }
-
-  let min_ns = min.as_nanos().min(u64::MAX as u128) as u64;
-  let max_ns = max.as_nanos().min(u64::MAX as u128) as u64;
-  Duration::from_nanos(rng.range_u64(min_ns, max_ns))
 }

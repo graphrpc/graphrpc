@@ -1,8 +1,8 @@
 //! Deterministic memory-refusal handle for testing allocation failure at the *k*-th request.
 
+use core::cell::Cell;
 use core::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::Rc;
 
 /// Error returned by [`MemoryGate::ask`] when a simulated allocation request is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -22,25 +22,26 @@ pub enum MemoryRule {
   /// Never refuse any memory request (still counts every request).
   Unlimited,
   /// Refuse only the 0-indexed `k`-th memory request and allow all others.
-  RefuseOnly(usize),
+  RefuseOnly(u64),
   /// Refuse the 0-indexed `k`-th memory request and every request after it.
-  RefuseFrom(usize),
+  RefuseFrom(u64),
 }
 
 #[derive(Debug)]
 struct MemoryGateInner {
   rule: MemoryRule,
-  asks: AtomicUsize,
-  refusals: AtomicUsize,
+  asks: Cell<u64>,
+  refusals: Cell<u64>,
 }
 
-/// Shared handle handed to machine constructors so tests can refuse the *k*-th asking for memory.
+/// Shared single-threaded handle handed to machine constructors so tests can refuse the *k*-th
+/// asking for memory identically on 32-bit and 64-bit targets.
 ///
-/// Cloning a [`MemoryGate`] shares the same underlying request counter and refusal rule across
-/// the harness and every machine built with it.
+/// Cloning a [`MemoryGate`] shares the same underlying 64-bit request counter and refusal rule
+/// across the harness and every machine built with it.
 #[derive(Clone, Debug)]
 pub struct MemoryGate {
-  inner: Arc<MemoryGateInner>,
+  inner: Rc<MemoryGateInner>,
 }
 
 impl MemoryGate {
@@ -51,22 +52,22 @@ impl MemoryGate {
 
   /// Creates a gate that refuses only the 0-indexed `k`-th memory request (`0` refuses the first
   /// request) and allows all other requests.
-  pub fn refuse_only(k: usize) -> Self {
+  pub fn refuse_only(k: u64) -> Self {
     Self::with_rule(MemoryRule::RefuseOnly(k))
   }
 
   /// Creates a gate that refuses the 0-indexed `k`-th memory request and every request after it.
-  pub fn refuse_from(k: usize) -> Self {
+  pub fn refuse_from(k: u64) -> Self {
     Self::with_rule(MemoryRule::RefuseFrom(k))
   }
 
   /// Creates a gate governed by `rule`.
   pub fn with_rule(rule: MemoryRule) -> Self {
     Self {
-      inner: Arc::new(MemoryGateInner {
+      inner: Rc::new(MemoryGateInner {
         rule,
-        asks: AtomicUsize::new(0),
-        refusals: AtomicUsize::new(0),
+        asks: Cell::new(0),
+        refusals: Cell::new(0),
       }),
     }
   }
@@ -82,7 +83,8 @@ impl MemoryGate {
   ///
   /// Returns [`MemoryRefused`] when the current request index matches the configured refusal rule.
   pub fn ask(&self) -> Result<(), MemoryRefused> {
-    let idx = self.inner.asks.fetch_add(1, Ordering::Relaxed);
+    let idx = self.inner.asks.get();
+    self.inner.asks.set(idx.saturating_add(1));
     let refused = match self.inner.rule {
       MemoryRule::Unlimited => false,
       MemoryRule::RefuseOnly(k) => idx == k,
@@ -90,7 +92,10 @@ impl MemoryGate {
     };
 
     if refused {
-      self.inner.refusals.fetch_add(1, Ordering::Relaxed);
+      self
+        .inner
+        .refusals
+        .set(self.inner.refusals.get().saturating_add(1));
       Err(MemoryRefused)
     } else {
       Ok(())
@@ -98,19 +103,19 @@ impl MemoryGate {
   }
 
   /// Returns the total number of [`MemoryGate::ask`] calls made so far.
-  pub fn asks(&self) -> usize {
-    self.inner.asks.load(Ordering::Relaxed)
+  pub fn asks(&self) -> u64 {
+    self.inner.asks.get()
   }
 
   /// Returns the total number of requests refused so far.
-  pub fn refusals(&self) -> usize {
-    self.inner.refusals.load(Ordering::Relaxed)
+  pub fn refusals(&self) -> u64 {
+    self.inner.refusals.get()
   }
 
   /// Resets the recorded ask and refusal counts to zero without changing the refusal rule.
   pub fn reset(&self) {
-    self.inner.asks.store(0, Ordering::Relaxed);
-    self.inner.refusals.store(0, Ordering::Relaxed);
+    self.inner.asks.set(0);
+    self.inner.refusals.set(0);
   }
 }
 

@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
   EndReason, EndStatus, Ended, Input, Instant, Left, Machine, MemoryGate, MemoryRefused,
@@ -924,7 +924,12 @@ fn seeded_program_steps_drive_take_give_stop_and_idle_deterministically() {
     fn run(&mut self, _now: Instant) {}
 
     fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
-      Ended::done()
+      self.stopped = true;
+      if self.received_in.is_empty() {
+        Ended::done()
+      } else {
+        Ended::pending()
+      }
     }
 
     fn can_program_step(&self) -> bool {
@@ -1284,6 +1289,7 @@ struct MultiStreamEchoServer {
   outgoing: BTreeMap<StreamId, VecDeque<u8>>,
   uni_received: BTreeMap<StreamId, Vec<u8>>,
   fin_received: BTreeMap<StreamId, bool>,
+  fin_sent: BTreeSet<StreamId>,
   actions: VecDeque<StreamAction>,
   reset_stream_on_input: Option<(StreamId, u64)>,
   pause_stream_until: Option<(StreamId, Instant)>,
@@ -1295,6 +1301,7 @@ impl MultiStreamEchoServer {
       outgoing: BTreeMap::new(),
       uni_received: BTreeMap::new(),
       fin_received: BTreeMap::new(),
+      fin_sent: BTreeSet::new(),
       actions: VecDeque::new(),
       reset_stream_on_input: None,
       pause_stream_until: None,
@@ -1368,6 +1375,7 @@ impl StreamMachine for MultiStreamEchoServer {
     let is_server_uni = stream.is_uni() && stream.initiator() == Side::Server;
     let Some(queue) = self.outgoing.get_mut(&stream) else {
       return if fin_seen || is_server_uni {
+        self.fin_sent.insert(stream);
         Left::closed(0)
       } else {
         Left::idle(0)
@@ -1386,6 +1394,7 @@ impl StreamMachine for MultiStreamEchoServer {
       Left::more(written)
     } else if fin_seen || is_server_uni {
       self.outgoing.remove(&stream);
+      self.fin_sent.insert(stream);
       Left::closed(written)
     } else {
       Left::idle(written)
@@ -1394,6 +1403,9 @@ impl StreamMachine for MultiStreamEchoServer {
 
   fn writable_streams(&self, out: &mut Vec<StreamId>) {
     for (&stream, queue) in &self.outgoing {
+      if self.fin_sent.contains(&stream) {
+        continue;
+      }
       let is_server_uni = stream.is_uni() && stream.initiator() == Side::Server;
       if !queue.is_empty()
         || is_server_uni
@@ -1403,7 +1415,7 @@ impl StreamMachine for MultiStreamEchoServer {
       }
     }
     for (&stream, &fin) in &self.fin_received {
-      if fin && !self.outgoing.contains_key(&stream) {
+      if fin && !self.fin_sent.contains(&stream) && !self.outgoing.contains_key(&stream) {
         out.push(stream);
       }
     }
@@ -2012,8 +2024,9 @@ impl Machine for FourByteReader {
 }
 
 #[test]
-fn break_fires_end_broken_when_partial_bytes_or_pause_remain() {
-  // 1) Pipe breaks mid-frame (6 octets sent, reader requires 4-octet frames -> 2 trailing octets).
+fn break_reports_hang_when_ready_bytes_or_pause_remain_untaken() {
+  // 1) Pipe breaks mid-frame (6 octets sent, reader requires 4-octet frames -> 2 ready octets
+  //    left untaken). Because ready octets are not discarded on break, the simulator reports Hang.
   let pipe_cfg = PipeConfig::new()
     .with_max_chunk(8)
     .with_max_write_room(8)
@@ -2022,24 +2035,28 @@ fn break_fires_end_broken_when_partial_bytes_or_pause_remain() {
 
   let mut c1 = EchoClient::new(vec![0xab; 16]);
   let mut s1 = FourByteReader::new(false);
-  let r1 = PipeSim::run(11, &pipe_cfg, &mut c1, &mut s1).expect("mid-frame pipe break");
+  let err1 = PipeSim::run(11, &pipe_cfg, &mut c1, &mut s1).unwrap_err();
+  assert_eq!(err1.kind(), SimErrorKind::Hang);
   assert_eq!(c1.ended_reason, Some(EndReason::Broken));
   assert_eq!(s1.ended, Some(EndReason::Broken));
   assert_eq!(s1.received.len(), 4);
   assert!(
-    r1.trace()
+    err1
+      .trace()
       .iter()
       .any(|ev| matches!(ev.kind(), TraceKind::PipeBreak(b) if b.at_octet() == 6))
   );
 
-  // 2) Pipe breaks while receiver is explicitly InputNeed::Paused with unread octets buffered.
+  // 2) Pipe breaks while receiver is explicitly InputNeed::Paused with unread ready octets.
   let mut c2 = EchoClient::new(vec![0xcd; 16]);
   let mut s2 = FourByteReader::new(true);
-  let r2 = PipeSim::run(12, &pipe_cfg, &mut c2, &mut s2).expect("paused pipe break");
+  let err2 = PipeSim::run(12, &pipe_cfg, &mut c2, &mut s2).unwrap_err();
+  assert_eq!(err2.kind(), SimErrorKind::Hang);
   assert_eq!(c2.ended_reason, Some(EndReason::Broken));
   assert_eq!(s2.ended, Some(EndReason::Broken));
   assert!(
-    r2.trace()
+    err2
+      .trace()
       .iter()
       .any(|ev| matches!(ev.kind(), TraceKind::PipeBreak(b) if b.at_octet() == 6))
   );
@@ -2050,11 +2067,13 @@ fn break_fires_end_broken_when_partial_bytes_or_pause_remain() {
     .with_break_after_messages(Some(1));
   let mut c3 = MessageEchoClient::new(vec![b"abcdef".to_vec(), b"ghijkl".to_vec()]);
   let mut s3 = FourByteReader::new(true);
-  let r3 = MessageSim::run(13, &msg_cfg, &mut c3, &mut s3).expect("paused message break");
+  let err3 = MessageSim::run(13, &msg_cfg, &mut c3, &mut s3).unwrap_err();
+  assert_eq!(err3.kind(), SimErrorKind::Hang);
   assert_eq!(c3.ended, Some(EndReason::Broken));
   assert_eq!(s3.ended, Some(EndReason::Broken));
   assert!(
-    r3.trace()
+    err3
+      .trace()
       .iter()
       .any(|ev| matches!(ev.kind(), TraceKind::MessageBreak(b) if b.at_message() == 1))
   );
@@ -2277,6 +2296,7 @@ fn input_paused_not_woken_early_by_in_flight_delivery_under_delay() {
 struct MinFourStreamEcho {
   pending: BTreeMap<StreamId, VecDeque<u8>>,
   fin_in: BTreeMap<StreamId, bool>,
+  fin_sent: BTreeSet<StreamId>,
 }
 
 impl MinFourStreamEcho {
@@ -2284,6 +2304,7 @@ impl MinFourStreamEcho {
     Self {
       pending: BTreeMap::new(),
       fin_in: BTreeMap::new(),
+      fin_sent: BTreeSet::new(),
     }
   }
 }
@@ -2330,6 +2351,7 @@ impl StreamMachine for MinFourStreamEcho {
     if !buf.is_empty() {
       Left::more(written)
     } else if self.fin_in.get(&stream).copied().unwrap_or(false) {
+      self.fin_sent.insert(stream);
       Left::closed(written)
     } else {
       Left::idle(written)
@@ -2338,12 +2360,15 @@ impl StreamMachine for MinFourStreamEcho {
 
   fn writable_streams(&self, out: &mut Vec<StreamId>) {
     for (&id, buf) in &self.pending {
+      if self.fin_sent.contains(&id) {
+        continue;
+      }
       if !buf.is_empty() || self.fin_in.get(&id).copied().unwrap_or(false) {
         out.push(id);
       }
     }
     for (&id, &done) in &self.fin_in {
-      if done && !self.pending.contains_key(&id) {
+      if done && !self.fin_sent.contains(&id) && !self.pending.contains_key(&id) {
         out.push(id);
       }
     }
@@ -2397,4 +2422,1449 @@ fn min_offer_needed_advances_past_truncated_ready_zero_in_pipe_and_streams() {
       .expect("stream advances past truncated ready(0)");
     assert_eq!(c.received.get(&s0), Some(&payload));
   }
+}
+
+// ── Carrier invariant pairs (broken machine caught vs. mended machine passes) ──────────────
+
+struct IdlePeer;
+
+impl Machine for IdlePeer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(b) => Took::ready(b.len()),
+      Input::Border | Input::End => Took::ready(0),
+    }
+  }
+
+  fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+    Left::idle(0)
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+}
+
+struct IdleStreamPeer {
+  resets: Vec<StreamSignal>,
+  ends: Vec<(StreamId, Instant)>,
+}
+
+impl IdleStreamPeer {
+  fn new() -> Self {
+    Self {
+      resets: Vec::new(),
+      ends: Vec::new(),
+    }
+  }
+}
+
+impl StreamMachine for IdleStreamPeer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, now: Instant, stream: StreamId, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(b) => Took::ready(b.len()),
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.ends.push((stream, now));
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, _stream: StreamId, _room: &mut Self::Room<'_>) -> Self::Left {
+    Left::idle(0)
+  }
+
+  fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+  fn on_reset(&mut self, _now: Instant, signal: StreamSignal) {
+    self.resets.push(signal);
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+}
+
+#[test]
+fn pipe_break_retains_ready_byte_pair() {
+  struct OneByteSender {
+    sent: bool,
+  }
+
+  impl Machine for OneByteSender {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if self.sent {
+        return Left::idle(0);
+      }
+      self.sent = true;
+      let n = room.write(&[0x42]);
+      Left::idle(n)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  struct SelectiveReceiver {
+    consume: bool,
+  }
+
+  impl Machine for SelectiveReceiver {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) if self.consume => Took::ready(b.len()),
+        Input::Octets(_) => Took::ready(0),
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg = PipeConfig::new()
+    .with_delay(Duration::ZERO)
+    .with_slow_read_chance_pct(0)
+    .with_break_after_octets(Some(1));
+
+  // Broken: leaves an already-ready byte untaken when the pipe breaks.
+  let mut c_bad = OneByteSender { sent: false };
+  let mut s_bad = SelectiveReceiver { consume: false };
+  let err = PipeSim::run(5, &cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::Hang);
+  assert_eq!(err.seed(), 5);
+
+  // Mended: takes the ready byte before the pipe breaks.
+  let mut c_ok = OneByteSender { sent: false };
+  let mut s_ok = SelectiveReceiver { consume: true };
+  PipeSim::run(5, &cfg, &mut c_ok, &mut s_ok).expect("mended receiver consumes ready byte");
+}
+
+#[test]
+fn message_break_retains_pending_border_pair() {
+  struct OneMessageSender {
+    sent: bool,
+  }
+
+  impl Machine for OneMessageSender {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if self.sent {
+        return Left::idle(0);
+      }
+      self.sent = true;
+      let n = room.write(&[0x99]);
+      Left::idle(n)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  struct BorderPauseReceiver {
+    pause_before_border: bool,
+    saw_border: bool,
+  }
+
+  impl Machine for BorderPauseReceiver {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          if self.pause_before_border {
+            Took::paused(b.len())
+          } else {
+            Took::ready(b.len())
+          }
+        }
+        Input::Border => {
+          self.saw_border = true;
+          Took::ready(0)
+        }
+        Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg = MessageConfig::new()
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_slow_read_chance_pct(0)
+    .with_break_after_messages(Some(1));
+
+  // Broken: pauses right after message octets, leaving Input::Border undelivered at break.
+  let mut c_bad = OneMessageSender { sent: false };
+  let mut s_bad = BorderPauseReceiver {
+    pause_before_border: true,
+    saw_border: false,
+  };
+  let err = MessageSim::run(6, &cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::Hang);
+  assert!(!s_bad.saw_border);
+
+  // Mended: remains ready and consumes Input::Border before the break finishes.
+  let mut c_ok = OneMessageSender { sent: false };
+  let mut s_ok = BorderPauseReceiver {
+    pause_before_border: false,
+    saw_border: false,
+  };
+  MessageSim::run(6, &cfg, &mut c_ok, &mut s_ok).expect("mended receiver accepts border");
+  assert!(s_ok.saw_border);
+}
+
+#[test]
+fn pause_holds_back_eof_on_pipe_and_messages_pair() {
+  struct ClosingOneByteClient {
+    sent: bool,
+  }
+
+  impl Machine for ClosingOneByteClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if self.sent {
+        return Left::closed(0);
+      }
+      self.sent = true;
+      let n = room.write(&[0x01]);
+      Left::closed(n)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  struct PauseBeforeEofServer {
+    pause_on_border: bool,
+    resume_after: Option<Duration>,
+    wake_at: Option<Instant>,
+    paused: bool,
+    eof_at: Option<Instant>,
+  }
+
+  impl Machine for PauseBeforeEofServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) if !self.pause_on_border => {
+          self.paused = true;
+          if let Some(d) = self.resume_after {
+            self.wake_at = Some(now.saturating_add(d));
+          }
+          Took::paused(b.len())
+        }
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border if self.pause_on_border => {
+          self.paused = true;
+          if let Some(d) = self.resume_after {
+            self.wake_at = Some(now.saturating_add(d));
+          }
+          Took::paused(0)
+        }
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.eof_at = Some(now);
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::closed(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      self.wake_at
+    }
+
+    fn run(&mut self, now: Instant) {
+      if self.wake_at.is_some_and(|t| now >= t) {
+        self.wake_at = None;
+        self.paused = false;
+      }
+    }
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let pipe_cfg = PipeConfig::new()
+    .with_delay(Duration::from_millis(1))
+    .with_slow_read_chance_pct(0);
+
+  // Pipe broken: pauses on byte without ever resuming -> Input::End withheld -> Hang.
+  let mut pc_bad = ClosingOneByteClient { sent: false };
+  let mut ps_bad = PauseBeforeEofServer {
+    pause_on_border: false,
+    resume_after: None,
+    wake_at: None,
+    paused: false,
+    eof_at: None,
+  };
+  let err = PipeSim::run(10, &pipe_cfg, &mut pc_bad, &mut ps_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::Hang);
+  assert_eq!(ps_bad.eof_at, None);
+
+  // Pipe mended: releases pause via timer 2 ms later -> Input::End delivered only at >= 3 ms.
+  let mut pc_ok = ClosingOneByteClient { sent: false };
+  let mut ps_ok = PauseBeforeEofServer {
+    pause_on_border: false,
+    resume_after: Some(Duration::from_millis(2)),
+    wake_at: None,
+    paused: false,
+    eof_at: None,
+  };
+  PipeSim::run(10, &pipe_cfg, &mut pc_ok, &mut ps_ok).expect("pipe delivers EOF after unpause");
+  assert_eq!(ps_ok.eof_at, Some(Instant::from_millis(3)));
+
+  let msg_cfg = MessageConfig::new()
+    .with_delay_range(Duration::from_millis(1), Duration::from_millis(1))
+    .with_slow_read_chance_pct(0);
+
+  // Messages broken: pauses on Input::Border without resuming -> Input::End withheld -> Hang.
+  let mut mc_bad = ClosingOneByteClient { sent: false };
+  let mut ms_bad = PauseBeforeEofServer {
+    pause_on_border: true,
+    resume_after: None,
+    wake_at: None,
+    paused: false,
+    eof_at: None,
+  };
+  let merr = MessageSim::run(10, &msg_cfg, &mut mc_bad, &mut ms_bad).unwrap_err();
+  assert_eq!(merr.kind(), SimErrorKind::Hang);
+  assert_eq!(ms_bad.eof_at, None);
+
+  // Messages mended: releases pause via timer -> Input::End delivered strictly after unpause.
+  let mut mc_ok = ClosingOneByteClient { sent: false };
+  let mut ms_ok = PauseBeforeEofServer {
+    pause_on_border: true,
+    resume_after: Some(Duration::from_millis(2)),
+    wake_at: None,
+    paused: false,
+    eof_at: None,
+  };
+  MessageSim::run(10, &msg_cfg, &mut mc_ok, &mut ms_ok)
+    .expect("messages deliver EOF after unpause");
+  assert_eq!(ms_ok.eof_at, Some(Instant::from_millis(3)));
+}
+
+#[test]
+fn stream_reset_respects_max_open_streams_pair() {
+  struct ResetOnlyClient {
+    pending: Option<StreamAction>,
+  }
+
+  impl StreamMachine for ResetOnlyClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      self.pending.take()
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let sig = StreamSignal::new(StreamId::client_uni(0), 7);
+
+  // Broken: client opens client_uni(0) via Reset while max_open_streams = Some(0).
+  let zero_cfg = StreamConfig::new()
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_max_open_streams(Some(0));
+  let mut c_bad = ResetOnlyClient {
+    pending: Some(StreamAction::Reset(sig)),
+  };
+  let mut s_bad = IdleStreamPeer::new();
+  let err = StreamSim::run(1, &zero_cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::InvalidProgress);
+  assert!(s_bad.resets.is_empty());
+
+  // Mended: limit allows 1 open stream -> reset delivered to server cleanly.
+  let one_cfg = zero_cfg.with_max_open_streams(Some(1));
+  let mut c_ok = ResetOnlyClient {
+    pending: Some(StreamAction::Reset(sig)),
+  };
+  let mut s_ok = IdleStreamPeer::new();
+  StreamSim::run(1, &one_cfg, &mut c_ok, &mut s_ok).expect("reset within limit succeeds");
+  assert_eq!(s_ok.resets, vec![sig]);
+
+  // Broken: StopSending opening client_bidi(0) while max_open_streams = Some(0) is also rejected.
+  let bidi_sig = StreamSignal::new(StreamId::client_bidi(0), 7);
+  let mut c_stop = ResetOnlyClient {
+    pending: Some(StreamAction::StopSending(bidi_sig)),
+  };
+  let mut s_stop = IdleStreamPeer::new();
+  assert_eq!(
+    StreamSim::run(1, &zero_cfg, &mut c_stop, &mut s_stop)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+
+  // Broken: client cannot StopSending on its own one-way send stream client_uni(0).
+  let mut c_wrong_dir = ResetOnlyClient {
+    pending: Some(StreamAction::StopSending(sig)),
+  };
+  let mut s_wrong_dir = IdleStreamPeer::new();
+  assert_eq!(
+    StreamSim::run(1, &one_cfg, &mut c_wrong_dir, &mut s_wrong_dir)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+}
+
+#[test]
+fn non_initiator_cannot_write_unopened_bidi_stream_pair() {
+  struct ServerWritesClientBidi {
+    wait_for_client: bool,
+    seen_client: bool,
+    sent: bool,
+  }
+
+  impl StreamMachine for ServerWritesClientBidi {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, stream: StreamId, input: Input<'_>) -> Self::Took {
+      if stream == StreamId::client_bidi(0) {
+        self.seen_client = true;
+      }
+      match input {
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      self.sent = true;
+      let n = room.write(b"hi");
+      Left::closed(n)
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if !self.sent && (!self.wait_for_client || self.seen_client) {
+        out.push(StreamId::client_bidi(0));
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+
+  // Broken: server writes on client_bidi(0) before client has ever opened it.
+  let mut c_bad = IdleStreamPeer::new();
+  let mut s_bad = ServerWritesClientBidi {
+    wait_for_client: false,
+    seen_client: false,
+    sent: false,
+  };
+  let err = StreamSim::run(2, &cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::InvalidProgress);
+
+  // Mended: client opens client_bidi(0) first, server replies only after observing it.
+  let mut c_ok = MultiStreamClient::new(&[(StreamId::client_bidi(0), b"go")], &[]);
+  let mut s_ok = ServerWritesClientBidi {
+    wait_for_client: true,
+    seen_client: false,
+    sent: false,
+  };
+  StreamSim::run(2, &cfg, &mut c_ok, &mut s_ok).expect("server responds on opened bidi stream");
+  assert_eq!(
+    c_ok.received.get(&StreamId::client_bidi(0)),
+    Some(&b"hi".to_vec())
+  );
+}
+
+#[test]
+fn delayed_reset_after_fin_rejected_pair() {
+  struct WriteThenResetClient {
+    send_fin_before_reset: bool,
+    wrote: bool,
+    queued_reset: Option<StreamAction>,
+  }
+
+  impl StreamMachine for WriteThenResetClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(&mut self, _now: Instant, stream: StreamId, room: &mut Self::Room<'_>) -> Self::Left {
+      self.wrote = true;
+      self.queued_reset = Some(StreamAction::Reset(StreamSignal::new(stream, 9)));
+      let n = room.write(&[0xaa]);
+      if self.send_fin_before_reset {
+        Left::closed(n)
+      } else {
+        Left::idle(n)
+      }
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if !self.wrote {
+        out.push(StreamId::client_uni(0));
+      }
+    }
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      self.queued_reset.take()
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg =
+    StreamConfig::new().with_delay_range(Duration::from_millis(1), Duration::from_millis(1));
+
+  // Broken: sends Left::closed(1) (FIN) and then emits Reset on the next poll.
+  let mut c_bad = WriteThenResetClient {
+    send_fin_before_reset: true,
+    wrote: false,
+    queued_reset: None,
+  };
+  let mut s_bad = IdleStreamPeer::new();
+  let err = StreamSim::run(3, &cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::InvalidProgress);
+  assert!(s_bad.ends.is_empty());
+  assert!(s_bad.resets.is_empty());
+
+  // Mended: sends Left::idle(1) without FIN, then resets -> server gets on_reset, no FIN.
+  let mut c_ok = WriteThenResetClient {
+    send_fin_before_reset: false,
+    wrote: false,
+    queued_reset: None,
+  };
+  let mut s_ok = IdleStreamPeer::new();
+  StreamSim::run(3, &cfg, &mut c_ok, &mut s_ok).expect("reset before FIN delivers cleanly");
+  assert!(s_ok.ends.is_empty());
+  assert_eq!(
+    s_ok.resets,
+    vec![StreamSignal::new(StreamId::client_uni(0), 9)]
+  );
+}
+
+#[test]
+fn memory_gate_uses_u64_counters_above_u32_max() {
+  let big = u64::from(u32::MAX) + 1;
+  let gate = MemoryGate::refuse_only(big);
+  assert_eq!(gate.rule(), MemoryRule::RefuseOnly(big));
+  assert_eq!(gate.ask(), Ok(()));
+  assert_eq!(gate.asks(), 1u64);
+  assert_eq!(gate.refusals(), 0u64);
+}
+
+#[test]
+fn permanently_blocked_stream_writer_reports_hang_pair() {
+  struct SingleUniWriter {
+    sent: bool,
+  }
+
+  impl StreamMachine for SingleUniWriter {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      self.sent = true;
+      let n = room.write(b"x");
+      Left::closed(n)
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if !self.sent {
+        out.push(StreamId::client_uni(0));
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  // Broken: max_open_streams = Some(0) blocks client_uni(0) permanently -> Hang.
+  let blocked_cfg = StreamConfig::new()
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_max_open_streams(Some(0));
+  let mut c_bad = SingleUniWriter { sent: false };
+  let mut s_bad = IdleStreamPeer::new();
+  let err = StreamSim::run(4, &blocked_cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::Hang);
+  assert!(!c_bad.sent);
+
+  // Mended: max_open_streams = Some(1) permits client_uni(0) -> Ok.
+  let open_cfg = blocked_cfg.with_max_open_streams(Some(1));
+  let mut c_ok = SingleUniWriter { sent: false };
+  let mut s_ok = IdleStreamPeer::new();
+  StreamSim::run(4, &open_cfg, &mut c_ok, &mut s_ok).expect("unblocked writer succeeds");
+  assert!(c_ok.sent);
+}
+
+#[test]
+fn activity_after_done_rejected_across_all_three_carriers_pair() {
+  struct PostDoneTimerMachine {
+    return_done_with_timer: bool,
+    timer: Option<Instant>,
+    run_calls: usize,
+    done_ready: bool,
+  }
+
+  impl PostDoneTimerMachine {
+    fn new(return_done_with_timer: bool) -> Self {
+      Self {
+        return_done_with_timer,
+        timer: None,
+        run_calls: 0,
+        done_ready: false,
+      }
+    }
+  }
+
+  impl Machine for PostDoneTimerMachine {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      self.timer
+    }
+
+    fn run(&mut self, _now: Instant) {
+      self.run_calls += 1;
+      self.timer = None;
+      self.done_ready = true;
+    }
+
+    fn end(&mut self, now: Instant, _why: Self::End) -> Self::Ended {
+      if self.return_done_with_timer {
+        self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+        return Ended::done();
+      }
+      if self.done_ready {
+        Ended::done()
+      } else {
+        self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+        Ended::pending()
+      }
+    }
+  }
+
+  impl StreamMachine for PostDoneTimerMachine {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn due(&self) -> Option<Instant> {
+      self.timer
+    }
+
+    fn run(&mut self, _now: Instant) {
+      self.run_calls += 1;
+      self.timer = None;
+      self.done_ready = true;
+    }
+
+    fn end(&mut self, now: Instant, _why: Self::End) -> Self::Ended {
+      if self.return_done_with_timer {
+        self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+        return Ended::done();
+      }
+      if self.done_ready {
+        Ended::done()
+      } else {
+        self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+        Ended::pending()
+      }
+    }
+  }
+
+  // 1) PipeSim
+  let pipe_cfg = PipeConfig::new().with_break_after_octets(Some(0));
+  let mut pc_bad = PostDoneTimerMachine::new(true);
+  let mut ps_bad = IdlePeer;
+  let perr = PipeSim::run(71, &pipe_cfg, &mut pc_bad, &mut ps_bad).unwrap_err();
+  assert_eq!(perr.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(perr.seed(), 71);
+  assert!(perr.steps() >= 1);
+  assert_eq!(pc_bad.run_calls, 0);
+
+  let mut pc_ok = PostDoneTimerMachine::new(false);
+  let mut ps_ok = IdlePeer;
+  PipeSim::run(71, &pipe_cfg, &mut pc_ok, &mut ps_ok).expect("mended pipe pending->done");
+  assert_eq!(pc_ok.run_calls, 1);
+
+  // 2) MessageSim
+  let msg_cfg = MessageConfig::new().with_break_after_messages(Some(0));
+  let mut mc_bad = PostDoneTimerMachine::new(true);
+  let mut ms_bad = IdlePeer;
+  let merr = MessageSim::run(72, &msg_cfg, &mut mc_bad, &mut ms_bad).unwrap_err();
+  assert_eq!(merr.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(merr.seed(), 72);
+  assert_eq!(mc_bad.run_calls, 0);
+
+  let mut mc_ok = PostDoneTimerMachine::new(false);
+  let mut ms_ok = IdlePeer;
+  MessageSim::run(72, &msg_cfg, &mut mc_ok, &mut ms_ok).expect("mended message pending->done");
+  assert_eq!(mc_ok.run_calls, 1);
+
+  // 3) StreamSim
+  let stream_cfg = StreamConfig::new();
+  let mut sc_bad = PostDoneTimerMachine::new(true);
+  let mut ss_bad = IdleStreamPeer::new();
+  let serr = StreamSim::run(73, &stream_cfg, &mut sc_bad, &mut ss_bad).unwrap_err();
+  assert_eq!(serr.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(serr.seed(), 73);
+  assert_eq!(sc_bad.run_calls, 0);
+
+  let mut sc_ok = PostDoneTimerMachine::new(false);
+  let mut ss_ok = IdleStreamPeer::new();
+  StreamSim::run(73, &stream_cfg, &mut sc_ok, &mut ss_ok).expect("mended stream pending->done");
+  assert_eq!(sc_ok.run_calls, 1);
+
+  // 4) StreamSim rejects writable stream or signal emitted after returning Done.
+  struct PostDoneStreamActivity {
+    emit_stream: bool,
+    emit_signal: bool,
+    ended: bool,
+    signal_sent: bool,
+  }
+
+  impl StreamMachine for PostDoneStreamActivity {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if self.ended && self.emit_stream {
+        out.push(StreamId::client_uni(0));
+      }
+    }
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      if self.ended && self.emit_signal && !self.signal_sent {
+        self.signal_sent = true;
+        return Some(StreamAction::Reset(StreamSignal::new(
+          StreamId::client_uni(0),
+          1,
+        )));
+      }
+      None
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      self.ended = true;
+      Ended::done()
+    }
+  }
+
+  let mut st_bad = PostDoneStreamActivity {
+    emit_stream: true,
+    emit_signal: false,
+    ended: false,
+    signal_sent: false,
+  };
+  let mut st_peer = IdleStreamPeer::new();
+  assert_eq!(
+    StreamSim::run(74, &stream_cfg, &mut st_bad, &mut st_peer)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+
+  let mut sig_bad = PostDoneStreamActivity {
+    emit_stream: false,
+    emit_signal: true,
+    ended: false,
+    signal_sent: false,
+  };
+  let mut sig_peer = IdleStreamPeer::new();
+  assert_eq!(
+    StreamSim::run(75, &stream_cfg, &mut sig_bad, &mut sig_peer)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+}
+
+#[test]
+fn impossible_taken_count_on_border_or_end_rejected_pair() {
+  struct BadTakeServer {
+    take_on_border: usize,
+    take_on_end: usize,
+  }
+
+  impl Machine for BadTakeServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border => Took::ready(self.take_on_border),
+        Input::End => Took::ready(self.take_on_end),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::closed(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  impl StreamMachine for BadTakeServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => Took::ready(b.len()),
+        Input::Border => Took::ready(self.take_on_border),
+        Input::End => Took::ready(self.take_on_end),
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  // Pipe Input::End with taken = 1 -> InvalidProgress; taken = 0 -> Ok.
+  let pipe_cfg = PipeConfig::new().with_delay(Duration::ZERO);
+  let mut pc1 = EchoClient::new(b"a".to_vec());
+  pc1.expected_len = 0;
+  let mut ps1 = BadTakeServer {
+    take_on_border: 0,
+    take_on_end: 1,
+  };
+  assert_eq!(
+    PipeSim::run(8, &pipe_cfg, &mut pc1, &mut ps1)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+  let mut pc2 = EchoClient::new(b"a".to_vec());
+  pc2.expected_len = 0;
+  let mut ps2 = BadTakeServer {
+    take_on_border: 0,
+    take_on_end: 0,
+  };
+  PipeSim::run(8, &pipe_cfg, &mut pc2, &mut ps2).expect("pipe taken=0 on End passes");
+
+  // Messages Input::Border with taken = 1 and Input::End with taken = 1 -> InvalidProgress; 0 -> Ok.
+  let msg_cfg = MessageConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut mc1 = MessageEchoClient::new(vec![b"a".to_vec()]);
+  mc1.expected_count = 0;
+  let mut ms1 = BadTakeServer {
+    take_on_border: 1,
+    take_on_end: 0,
+  };
+  assert_eq!(
+    MessageSim::run(8, &msg_cfg, &mut mc1, &mut ms1)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+  let mut mc2 = MessageEchoClient::new(vec![b"a".to_vec()]);
+  mc2.expected_count = 0;
+  let mut ms2 = BadTakeServer {
+    take_on_border: 0,
+    take_on_end: 1,
+  };
+  assert_eq!(
+    MessageSim::run(8, &msg_cfg, &mut mc2, &mut ms2)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+  let mut mc3 = MessageEchoClient::new(vec![b"a".to_vec()]);
+  mc3.expected_count = 0;
+  let mut ms3 = BadTakeServer {
+    take_on_border: 0,
+    take_on_end: 0,
+  };
+  MessageSim::run(8, &msg_cfg, &mut mc3, &mut ms3).expect("messages taken=0 passes");
+
+  // Streams Input::End with taken = 1 -> InvalidProgress; taken = 0 -> Ok.
+  let stream_cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut sc1 = MultiStreamClient::new(&[], &[(StreamId::client_uni(0), b"a")]);
+  let mut ss1 = BadTakeServer {
+    take_on_border: 0,
+    take_on_end: 1,
+  };
+  assert_eq!(
+    StreamSim::run(8, &stream_cfg, &mut sc1, &mut ss1)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::InvalidProgress
+  );
+  let mut sc2 = MultiStreamClient::new(&[], &[(StreamId::client_uni(0), b"a")]);
+  let mut ss2 = BadTakeServer {
+    take_on_border: 0,
+    take_on_end: 0,
+  };
+  StreamSim::run(8, &stream_cfg, &mut sc2, &mut ss2).expect("streams taken=0 on End passes");
+}
+
+#[test]
+fn stream_shutdown_never_drops_pending_reset_pair() {
+  struct ResetDuringShutdownClient {
+    queue_in_end: bool,
+    wrote: bool,
+    action: Option<StreamAction>,
+    timer: Option<Instant>,
+    end_ready: bool,
+  }
+
+  impl StreamMachine for ResetDuringShutdownClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(&mut self, _now: Instant, stream: StreamId, room: &mut Self::Room<'_>) -> Self::Left {
+      self.wrote = true;
+      if !self.queue_in_end {
+        self.action = Some(StreamAction::Reset(StreamSignal::new(stream, 5)));
+      }
+      let n = room.write(&[0x55]);
+      Left::idle(n)
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if !self.wrote {
+        out.push(StreamId::client_uni(0));
+      }
+    }
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      self.action.take()
+    }
+
+    fn due(&self) -> Option<Instant> {
+      self.timer
+    }
+
+    fn run(&mut self, _now: Instant) {
+      self.timer = None;
+      self.end_ready = true;
+    }
+
+    fn end(&mut self, now: Instant, _why: Self::End) -> Self::Ended {
+      if !self.queue_in_end || self.end_ready {
+        return Ended::done();
+      }
+      self.action = Some(StreamAction::Reset(StreamSignal::new(
+        StreamId::client_uni(0),
+        5,
+      )));
+      self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+      Ended::pending()
+    }
+  }
+
+  let cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+
+  // Broken: queues Reset only inside end(Orderly) after carrier entered shutdown -> Hang.
+  let mut c_bad = ResetDuringShutdownClient {
+    queue_in_end: true,
+    wrote: false,
+    action: None,
+    timer: None,
+    end_ready: false,
+  };
+  let mut s_bad = IdleStreamPeer::new();
+  let err = StreamSim::run(9, &cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::Hang);
+
+  // Mended: queues Reset while connection is open -> server notified before shutdown -> Ok.
+  let mut c_ok = ResetDuringShutdownClient {
+    queue_in_end: false,
+    wrote: false,
+    action: None,
+    timer: None,
+    end_ready: false,
+  };
+  let mut s_ok = IdleStreamPeer::new();
+  StreamSim::run(9, &cfg, &mut c_ok, &mut s_ok).expect("reset before shutdown delivered");
+  assert_eq!(
+    s_ok.resets,
+    vec![StreamSignal::new(StreamId::client_uni(0), 5)]
+  );
+}
+
+#[test]
+fn long_delays_above_u64_nanos_preserve_event_order() {
+  struct TimedOrderServer {
+    timer_at: Instant,
+    fired: bool,
+    timer_fired_at: Option<Instant>,
+    byte_arrived_at: Option<Instant>,
+  }
+
+  impl Machine for TimedOrderServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          self.byte_arrived_at = Some(now);
+          Took::ready(b.len())
+        }
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::closed(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      if self.fired {
+        None
+      } else {
+        Some(self.timer_at)
+      }
+    }
+
+    fn run(&mut self, now: Instant) {
+      self.fired = true;
+      self.timer_fired_at = Some(now);
+    }
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let timer_at = Instant::from_secs(19_000_000_000);
+  let min_delay = Duration::from_secs(20_000_000_000);
+  let max_delay = Duration::from_secs(20_000_000_001);
+
+  let cfg = PipeConfig::new()
+    .with_delay_range(min_delay, max_delay)
+    .with_slow_read_chance_pct(0);
+  let mut c = EchoClient::new(vec![0x7f]);
+  c.expected_len = 0;
+  let mut s = TimedOrderServer {
+    timer_at,
+    fired: false,
+    timer_fired_at: None,
+    byte_arrived_at: None,
+  };
+  PipeSim::run(15, &cfg, &mut c, &mut s).expect("long delay pipe run");
+  assert_eq!(s.timer_fired_at, Some(timer_at));
+  let arrived = s.byte_arrived_at.expect("byte arrived");
+  assert!(
+    arrived >= Instant::from_secs(20_000_000_000),
+    "expected arrival >= 20B s, got {arrived}"
+  );
+  assert!(s.timer_fired_at.unwrap() < arrived);
+}
+
+#[test]
+fn unbounded_poll_action_hits_step_limit_pair() {
+  struct EndlessResetClient {
+    endless: bool,
+    seq: u64,
+  }
+
+  impl StreamMachine for EndlessResetClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      if !self.endless && self.seq >= 1 {
+        return None;
+      }
+      let id = StreamId::client_uni(self.seq);
+      self.seq += 1;
+      Some(StreamAction::Reset(StreamSignal::new(id, 1)))
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  // Broken: endless poll_action() stops cleanly at max_steps = 1.
+  let tight_cfg = StreamConfig::new().with_max_steps(1);
+  let mut c_bad = EndlessResetClient {
+    endless: true,
+    seq: 0,
+  };
+  let mut s_bad = IdleStreamPeer::new();
+  let err = StreamSim::run(16, &tight_cfg, &mut c_bad, &mut s_bad).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::StepLimitExceeded);
+  assert_eq!(err.steps(), 1);
+
+  // Mended: emits a single reset and terminates cleanly.
+  let ok_cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut c_ok = EndlessResetClient {
+    endless: false,
+    seq: 0,
+  };
+  let mut s_ok = IdleStreamPeer::new();
+  StreamSim::run(16, &ok_cfg, &mut c_ok, &mut s_ok).expect("finite reset completes");
+  assert_eq!(s_ok.resets.len(), 1);
+}
+
+#[test]
+fn extreme_buffer_config_values_do_not_panic() {
+  let payload = b"bounded".to_vec();
+
+  let pipe_cfg = PipeConfig::new()
+    .with_max_chunk(usize::MAX)
+    .with_max_write_room(usize::MAX)
+    .with_delay(Duration::ZERO);
+  let mut pc = EchoClient::new(payload.clone());
+  let mut ps = EchoServer::new();
+  PipeSim::run(17, &pipe_cfg, &mut pc, &mut ps).expect("extreme pipe config succeeds");
+  assert_eq!(pc.received, payload);
+
+  let msg_cfg = MessageConfig::new()
+    .with_max_message_len(usize::MAX)
+    .with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut mc = MessageEchoClient::new(vec![payload.clone()]);
+  let mut ms = MessageEchoServer::new(usize::MAX);
+  MessageSim::run(17, &msg_cfg, &mut mc, &mut ms).expect("extreme message config succeeds");
+  assert_eq!(mc.received, vec![payload.clone()]);
+
+  let stream_cfg = StreamConfig::new()
+    .with_max_chunk(usize::MAX)
+    .with_max_write_room(usize::MAX)
+    .with_delay_range(Duration::ZERO, Duration::ZERO);
+  let s0 = StreamId::client_bidi(0);
+  let mut sc = MultiStreamClient::new(&[(s0, &payload)], &[]);
+  let mut ss = MultiStreamEchoServer::new();
+  StreamSim::run(17, &stream_cfg, &mut sc, &mut ss).expect("extreme stream config succeeds");
+  assert_eq!(sc.received.get(&s0), Some(&payload));
 }

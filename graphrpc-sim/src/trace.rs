@@ -380,26 +380,56 @@ pub enum SimErrorKind {
   Hang,
   /// The simulation reached its configured maximum step count without finishing.
   StepLimitExceeded,
-  /// A machine reported taking more octets than offered or writing more octets than fit in room.
+  /// A machine violated the carrier contract (out-of-bounds count, activity after `Done`, or
+  /// illegal stream operation).
   InvalidProgress,
 }
 
-/// Error returned when a simulation hangs, hits its step limit, or observes invalid progress.
+/// Error returned when a simulation hangs, hits its step limit, or observes a machine violation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SimError {
   kind: SimErrorKind,
+  seed: u64,
   at: Instant,
   steps: usize,
+  detail: Option<String>,
   trace: Vec<TraceEvent>,
 }
 
 impl SimError {
-  /// Creates a [`SimError`] capturing the failure kind, timestamp, step count, and trace so far.
-  pub fn new(kind: SimErrorKind, at: Instant, steps: usize, trace: Vec<TraceEvent>) -> Self {
+  /// Creates a [`SimError`] capturing the failure kind, seed, timestamp, step count, and trace.
+  pub fn new(
+    kind: SimErrorKind,
+    seed: u64,
+    at: Instant,
+    steps: usize,
+    trace: Vec<TraceEvent>,
+  ) -> Self {
     Self {
       kind,
+      seed,
       at,
       steps,
+      detail: None,
+      trace,
+    }
+  }
+
+  /// Creates a [`SimError`] with an explicit diagnostic detail describing what failed.
+  pub fn with_detail(
+    kind: SimErrorKind,
+    seed: u64,
+    at: Instant,
+    steps: usize,
+    detail: impl Into<String>,
+    trace: Vec<TraceEvent>,
+  ) -> Self {
+    Self {
+      kind,
+      seed,
+      at,
+      steps,
+      detail: Some(detail.into()),
       trace,
     }
   }
@@ -407,6 +437,11 @@ impl SimError {
   /// Returns the [`SimErrorKind`].
   pub const fn kind(&self) -> SimErrorKind {
     self.kind
+  }
+
+  /// Returns the seed of the simulation run that failed.
+  pub const fn seed(&self) -> u64 {
+    self.seed
   }
 
   /// Returns the virtual timestamp when the simulation stopped.
@@ -417,6 +452,11 @@ impl SimError {
   /// Returns the number of steps executed before stopping.
   pub const fn steps(&self) -> usize {
     self.steps
+  }
+
+  /// Returns the human-readable failure detail, if any.
+  pub fn detail(&self) -> Option<&str> {
+    self.detail.as_deref()
   }
 
   /// Returns the recorded trace events up to the failure.
@@ -430,9 +470,20 @@ impl fmt::Display for SimError {
     let reason = match self.kind {
       SimErrorKind::Hang => "simulation hung while progress was still owed",
       SimErrorKind::StepLimitExceeded => "simulation exceeded maximum step count",
-      SimErrorKind::InvalidProgress => "machine reported out-of-bounds input/output count",
+      SimErrorKind::InvalidProgress => "machine violated carrier contract",
     };
-    write!(f, "{reason} at {} after {} steps", self.at, self.steps)
+    match &self.detail {
+      Some(detail) => write!(
+        f,
+        "{reason} ({detail}) for seed {} at {} after {} steps",
+        self.seed, self.at, self.steps
+      ),
+      None => write!(
+        f,
+        "{reason} for seed {} at {} after {} steps",
+        self.seed, self.at, self.steps
+      ),
+    }
   }
 }
 

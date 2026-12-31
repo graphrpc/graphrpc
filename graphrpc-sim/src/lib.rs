@@ -19,6 +19,7 @@ mod memory;
 mod messages;
 mod pipe;
 mod rng;
+mod rules;
 mod streams;
 mod time;
 mod trace;

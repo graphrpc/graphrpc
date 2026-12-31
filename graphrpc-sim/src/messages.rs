@@ -8,7 +8,10 @@ use crate::{
   EndReason, EndStatus, EndTrace, Input, InputNeed, Instant, Left, Machine, MemoryGate,
   MessageBreakTrace, MessageTrace, OutputNeed, ProgramAction, ProgramTrace, ReadPauseTrace, Rng,
   Side, SimError, SimErrorKind, SimReport, TimeJumpTrace, Took, TraceEvent, TraceKind,
-  pipe::{draw_program_action, random_duration},
+  rules::{
+    DoneActivity, Obligations, alloc_scratch, draw_program_action, guard_done, owed_reason,
+    random_duration,
+  },
 };
 
 /// Configuration for [`MessageSim`].
@@ -193,6 +196,7 @@ impl MessageDirection {
     !self.border_pending
       && self.sender_closed
       && !self.eof_delivered
+      && !self.receiver_paused
       && !self.receiver_closed
       && self.in_flight.is_empty()
       && self.ready.is_empty()
@@ -203,9 +207,29 @@ impl MessageDirection {
     self.eof_delivered || (self.sender_closed && self.receiver_closed)
   }
 
-  fn has_undelivered(&self) -> bool {
-    !self.receiver_closed
-      && (self.border_pending || !self.ready.is_empty() || !self.in_flight.is_empty())
+  fn has_in_flight(&self) -> bool {
+    !self.receiver_closed && !self.in_flight.is_empty()
+  }
+
+  fn has_ready(&self) -> bool {
+    !self.receiver_closed && !self.ready.is_empty()
+  }
+
+  fn has_border(&self) -> bool {
+    !self.receiver_closed && self.border_pending
+  }
+
+  fn has_pending_eof(&self) -> bool {
+    self.sender_closed && !self.eof_delivered && !self.receiver_closed
+  }
+
+  fn is_paused_blocking(&self) -> bool {
+    self.receiver_paused && !self.eof_delivered && !self.receiver_closed
+  }
+
+  fn drop_in_flight(&mut self) {
+    self.in_flight.clear();
+    self.read_paused_until = None;
   }
 
   fn next_wakeup(&self, now: Instant) -> Option<Instant> {
@@ -328,7 +352,17 @@ impl MessageSim {
     let mut broken = false;
     let mut break_armed_at: Option<usize> = None;
 
-    let mut room_buf = vec![0u8; config.max_message_len];
+    let mut room_buf = alloc_scratch(config.max_message_len).map_err(|detail| {
+      SimError::with_detail(
+        SimErrorKind::InvalidProgress,
+        seed,
+        now,
+        0,
+        detail,
+        Vec::new(),
+      )
+    })?;
+    let max_msg_cap = room_buf.len();
     let mut actions = Vec::with_capacity(12);
 
     if config.break_after_messages == Some(0) {
@@ -361,8 +395,8 @@ impl MessageSim {
         && !s2c.border_pending
       {
         broken = true;
-        c2s.clear();
-        s2c.clear();
+        c2s.drop_in_flight();
+        s2c.drop_in_flight();
         trace.push(TraceEvent::new(
           now,
           None,
@@ -370,40 +404,79 @@ impl MessageSim {
         ));
       }
 
+      // Rule 2: once a peer has returned `EndStatus::Done`, it is asked nothing and may do
+      // nothing further.
+      guard_done(
+        client_end_done,
+        Side::Client,
+        DoneActivity {
+          has_due: client.due().is_some(),
+          can_program_step: client.can_program_step(),
+          ..DoneActivity::default()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
+      guard_done(
+        server_end_done,
+        Side::Server,
+        DoneActivity {
+          has_due: server.due().is_some(),
+          can_program_step: server.can_program_step(),
+          ..DoneActivity::default()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
+
       actions.clear();
 
-      if client.due().is_some_and(|t| t.into() <= now) {
+      if !client_end_done && client.due().is_some_and(|t| t.into() <= now) {
         actions.push(MsgAction::Run(Side::Client));
       }
-      if server.due().is_some_and(|t| t.into() <= now) {
+      if !server_end_done && server.due().is_some_and(|t| t.into() <= now) {
         actions.push(MsgAction::Run(Side::Server));
       }
-      if client.can_program_step() && client_prog_paused_until.is_none() {
+      if !client_end_done && client.can_program_step() && client_prog_paused_until.is_none() {
         actions.push(MsgAction::Program(Side::Client));
       }
-      if server.can_program_step() && server_prog_paused_until.is_none() {
+      if !server_end_done && server.can_program_step() && server_prog_paused_until.is_none() {
         actions.push(MsgAction::Program(Side::Server));
       }
-      if !broken && break_armed_at.is_none() && !c2s.sender_closed && !client_output_idle {
+      if !broken
+        && !client_end_done
+        && break_armed_at.is_none()
+        && !c2s.sender_closed
+        && !client_output_idle
+      {
         actions.push(MsgAction::Output(Side::Client));
       }
-      if !broken && break_armed_at.is_none() && !s2c.sender_closed && !server_output_idle {
+      if !broken
+        && !server_end_done
+        && break_armed_at.is_none()
+        && !s2c.sender_closed
+        && !server_output_idle
+      {
         actions.push(MsgAction::Output(Side::Server));
       }
 
-      if !broken && s2c.can_deliver_border(now) {
+      if !client_end_done && s2c.can_deliver_border(now) {
         actions.push(MsgAction::Border(Side::Client));
-      } else if !broken && s2c.can_read_message(now) {
+      } else if !client_end_done && s2c.can_read_message(now) {
         actions.push(MsgAction::Input(Side::Client));
-      } else if !broken && s2c.can_deliver_eof(now) {
+      } else if !broken && !client_end_done && s2c.can_deliver_eof(now) {
         actions.push(MsgAction::HalfClose(Side::Client));
       }
 
-      if !broken && c2s.can_deliver_border(now) {
+      if !server_end_done && c2s.can_deliver_border(now) {
         actions.push(MsgAction::Border(Side::Server));
-      } else if !broken && c2s.can_read_message(now) {
+      } else if !server_end_done && c2s.can_read_message(now) {
         actions.push(MsgAction::Input(Side::Server));
-      } else if !broken && c2s.can_deliver_eof(now) {
+      } else if !broken && !server_end_done && c2s.can_deliver_eof(now) {
         actions.push(MsgAction::HalfClose(Side::Server));
       }
 
@@ -416,10 +489,18 @@ impl MessageSim {
       };
 
       if let Some(reason) = end_reason {
-        if !client_end_done && (!client_end_pending || client_end_retry_ready) {
+        if !client_end_done
+          && !s2c.can_deliver_border(now)
+          && !s2c.can_read_message(now)
+          && (!client_end_pending || client_end_retry_ready)
+        {
           actions.push(MsgAction::End(Side::Client, reason));
         }
-        if !server_end_done && (!server_end_pending || server_end_retry_ready) {
+        if !server_end_done
+          && !c2s.can_deliver_border(now)
+          && !c2s.can_read_message(now)
+          && (!server_end_pending || server_end_retry_ready)
+        {
           actions.push(MsgAction::End(Side::Server, reason));
         }
       }
@@ -436,27 +517,29 @@ impl MessageSim {
         };
 
         if !broken {
-          if let Some(t) = c2s.next_wakeup(now) {
+          if !server_end_done && let Some(t) = c2s.next_wakeup(now) {
             consider(t);
           }
-          if let Some(t) = s2c.next_wakeup(now) {
+          if !client_end_done && let Some(t) = s2c.next_wakeup(now) {
             consider(t);
           }
         }
-        if client.can_program_step()
+        if !client_end_done
+          && client.can_program_step()
           && let Some(t) = client_prog_paused_until
         {
           consider(t);
         }
-        if server.can_program_step()
+        if !server_end_done
+          && server.can_program_step()
           && let Some(t) = server_prog_paused_until
         {
           consider(t);
         }
-        if let Some(t) = client.due() {
+        if !client_end_done && let Some(t) = client.due() {
           consider(t.into());
         }
-        if let Some(t) = server.due() {
+        if !server_end_done && let Some(t) = server.due() {
           consider(t.into());
         }
 
@@ -464,6 +547,7 @@ impl MessageSim {
           if steps >= config.max_steps {
             return Err(SimError::new(
               SimErrorKind::StepLimitExceeded,
+              seed,
               now,
               steps,
               trace,
@@ -479,12 +563,14 @@ impl MessageSim {
           continue;
         }
 
+        // At a break, only messages still in flight are lost; messages or borders already
+        // ready stay queued so they must be consumed or reported as a hang.
         if let Some(at_msg) = break_armed_at
           && !broken
         {
           broken = true;
-          c2s.clear();
-          s2c.clear();
+          c2s.drop_in_flight();
+          s2c.drop_in_flight();
           trace.push(TraceEvent::new(
             now,
             None,
@@ -493,15 +579,34 @@ impl MessageSim {
           continue;
         }
 
-        let msgs_left = !broken && (c2s.has_undelivered() || s2c.has_undelivered());
+        let obligations = Obligations {
+          client_owed: client.is_owed(),
+          server_owed: server.is_owed(),
+          client_end_done,
+          server_end_done,
+          client_end_pending,
+          server_end_pending,
+          client_paused: s2c.is_paused_blocking()
+            && (!broken || s2c.has_ready() || s2c.has_border()),
+          server_paused: c2s.is_paused_blocking()
+            && (!broken || c2s.has_ready() || c2s.has_border()),
+          octets_in_flight: !broken && (c2s.has_in_flight() || s2c.has_in_flight()),
+          octets_ready: c2s.has_ready() || s2c.has_ready(),
+          border_pending: c2s.has_border() || s2c.has_border(),
+          eof_pending: !broken && (c2s.has_pending_eof() || s2c.has_pending_eof()),
+          blocked_streams: false,
+          signals_pending: false,
+        };
 
-        if client.is_owed()
-          || server.is_owed()
-          || msgs_left
-          || client_end_pending
-          || server_end_pending
-        {
-          return Err(SimError::new(SimErrorKind::Hang, now, steps, trace));
+        if let Some(why) = owed_reason(&obligations) {
+          return Err(SimError::with_detail(
+            SimErrorKind::Hang,
+            seed,
+            now,
+            steps,
+            why,
+            trace,
+          ));
         }
 
         return Ok(SimReport::new(
@@ -516,6 +621,7 @@ impl MessageSim {
       if steps >= config.max_steps {
         return Err(SimError::new(
           SimErrorKind::StepLimitExceeded,
+          seed,
           now,
           steps,
           trace,
@@ -584,16 +690,18 @@ impl MessageSim {
           ));
         }
         MsgAction::Output(Side::Client) => {
-          let cap = config.max_message_len;
+          let cap = max_msg_cap;
           let left: Left = {
             let mut room = C::Room::from(&mut room_buf[..cap]);
             client.output(C::Instant::from(now), &mut room).into()
           };
           if left.written() > cap {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "client output exceeded message buffer capacity",
               trace,
             ));
           }
@@ -629,16 +737,18 @@ impl MessageSim {
           ));
         }
         MsgAction::Output(Side::Server) => {
-          let cap = config.max_message_len;
+          let cap = max_msg_cap;
           let left: Left = {
             let mut room = S::Room::from(&mut room_buf[..cap]);
             server.output(S::Instant::from(now), &mut room).into()
           };
           if left.written() > cap {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "server output exceeded message buffer capacity",
               trace,
             ));
           }
@@ -680,10 +790,12 @@ impl MessageSim {
             .input(C::Instant::from(now), Input::Octets(&mut msg))
             .into();
           if took.taken() > msg_len {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "client input consumed more octets than offered",
               trace,
             ));
           }
@@ -723,10 +835,12 @@ impl MessageSim {
             .input(S::Instant::from(now), Input::Octets(&mut msg))
             .into();
           if took.taken() > msg_len {
-            return Err(SimError::new(
+            return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
+              seed,
               now,
               steps,
+              "server input consumed more octets than offered",
               trace,
             ));
           }
@@ -761,6 +875,16 @@ impl MessageSim {
         }
         MsgAction::Border(Side::Client) => {
           let took: Took = client.input(C::Instant::from(now), Input::Border).into();
+          if took.taken() > 0 {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              "client reported consuming octets on Input::Border",
+              trace,
+            ));
+          }
           s2c.border_pending = false;
           client_output_idle = false;
           match took.need() {
@@ -793,6 +917,16 @@ impl MessageSim {
         }
         MsgAction::Border(Side::Server) => {
           let took: Took = server.input(S::Instant::from(now), Input::Border).into();
+          if took.taken() > 0 {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              "server reported consuming octets on Input::Border",
+              trace,
+            ));
+          }
           c2s.border_pending = false;
           server_output_idle = false;
           match took.need() {
@@ -824,7 +958,17 @@ impl MessageSim {
           }
         }
         MsgAction::HalfClose(Side::Client) => {
-          let _ = client.input(C::Instant::from(now), Input::End);
+          let took: Took = client.input(C::Instant::from(now), Input::End).into();
+          if took.taken() > 0 {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              "client reported consuming octets on Input::End",
+              trace,
+            ));
+          }
           s2c.eof_delivered = true;
           client_output_idle = false;
           trace.push(TraceEvent::new(
@@ -834,7 +978,17 @@ impl MessageSim {
           ));
         }
         MsgAction::HalfClose(Side::Server) => {
-          let _ = server.input(S::Instant::from(now), Input::End);
+          let took: Took = server.input(S::Instant::from(now), Input::End).into();
+          if took.taken() > 0 {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              "server reported consuming octets on Input::End",
+              trace,
+            ));
+          }
           c2s.eof_delivered = true;
           server_output_idle = false;
           trace.push(TraceEvent::new(
