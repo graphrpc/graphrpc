@@ -21,6 +21,10 @@ default = ["std"]
 std = []
 alloc = []
 
+# Lets a simulator look into the machine. What stands behind it is public and may change in any
+# version; without it nothing of it is compiled.
+simulation = []
+
 [dependencies]
 
 [lints]

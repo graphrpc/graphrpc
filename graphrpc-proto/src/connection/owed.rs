@@ -1,0 +1,235 @@
+//! What the peer is owed, and what it may still waste.
+
+use crate::{
+  NoMemory, Parts,
+  frame::{Number, Ping},
+  memory::{Own, Table},
+  record::{Code, Failure},
+};
+
+use super::marks::{Mark, Marks};
+
+/// So many `PONG`s may wait to be written.
+pub(super) const MOST_PONGS: usize = 16;
+
+/// So many refusals may wait to be written.
+pub(super) const MOST_REFUSALS: usize = 1_024;
+
+/// So many frames without a use a peer may send at once.
+pub(super) const MOST_USELESS: u32 = 1_024;
+
+/// The `PONG`s that have to go, in the order of their `PING`s.
+pub(super) struct Pongs {
+  row: [[u8; Ping::LEN]; MOST_PONGS],
+  first: usize,
+  len: usize,
+}
+
+impl Pongs {
+  pub(super) const fn new() -> Self {
+    Self {
+      row: [[0; Ping::LEN]; MOST_PONGS],
+      first: 0,
+      len: 0,
+    }
+  }
+
+  pub(super) const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  pub(super) const fn is_full(&self) -> bool {
+    self.len >= MOST_PONGS
+  }
+
+  pub(super) fn push(&mut self, payload: [u8; Ping::LEN]) {
+    if !self.is_full()
+      && let Some(place) = self.row.get_mut(Self::place(self.first, self.len))
+    {
+      *place = payload;
+      self.len = self.len.saturating_add(1);
+    }
+  }
+
+  pub(super) fn first(&self) -> Option<[u8; Ping::LEN]> {
+    if self.is_empty() {
+      return None;
+    }
+    self.row.get(self.first).copied()
+  }
+
+  pub(super) const fn take_first(&mut self) {
+    if !self.is_empty() {
+      self.first = Self::place(self.first, 1);
+      self.len = self.len.saturating_sub(1);
+    }
+  }
+
+  const fn place(first: usize, behind: usize) -> usize {
+    first.wrapping_add(behind) % MOST_PONGS
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) const fn len(&self) -> usize {
+    self.len
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) fn iter(&self) -> impl Iterator<Item = &[u8; Ping::LEN]> {
+    (0..self.len).filter_map(|behind| self.row.get(Self::place(self.first, behind)))
+  }
+}
+
+/// Why a call is refused that never got a place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Why {
+  /// There is no place now. Perhaps the caller may come back after so many milliseconds.
+  Busy(Option<u32>),
+  /// The head has a word that this machine does not know.
+  UnknownWord(u32),
+}
+
+/// The refusal of a call that never got a place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Refusal {
+  pub(super) call: Number,
+  pub(super) why: Why,
+}
+
+impl Refusal {
+  /// What the caller is told: no handler has been given anything of the call.
+  pub(super) const fn failure(&self) -> Failure<'static> {
+    let (code, after, word) = match self.why {
+      Why::Busy(after) => (Code::BUSY, after, None),
+      Why::UnknownWord(word) => (Code::UNKNOWN_WORD, None, Some(word)),
+    };
+    let mut failure = Failure::new(code);
+    failure.not_begun = true;
+    failure.after = after;
+    failure.word = word;
+    failure
+  }
+}
+
+/// Whether one refusal more can wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Place {
+  Free,
+  /// Not before one has gone.
+  Full,
+  /// There is no memory for a single one.
+  Never,
+}
+
+/// The refusals that have to go, in the order of their calls.
+pub(super) struct Refusals {
+  row: Table<Refusal>,
+}
+
+impl Refusals {
+  pub(super) const fn new() -> Self {
+    Self { row: Table::new() }
+  }
+
+  /// Makes a place for one more, if there can be one.
+  pub(super) fn place<P: Parts>(&mut self, own: &mut Own<P>, marks: &mut Marks) -> Place {
+    if self.row.len() >= MOST_REFUSALS {
+      marks.set(Mark::RefusalsMost);
+      return Place::Full;
+    }
+
+    let had = self.row.room();
+    match own.grow(&mut self.row, MOST_REFUSALS) {
+      Ok(()) => {
+        if had > 0 && self.row.room() > had {
+          marks.set(Mark::RefusalsGrew);
+        }
+        Place::Free
+      }
+      Err(NoMemory) if had == 0 => {
+        marks.set(Mark::RefusalsNone);
+        Place::Never
+      }
+      Err(NoMemory) => {
+        marks.set(Mark::RefusalsFull);
+        Place::Full
+      }
+    }
+  }
+
+  pub(super) fn push(&mut self, refusal: Refusal) {
+    self.row.push(refusal);
+  }
+
+  pub(super) fn first(&self) -> Option<&Refusal> {
+    self.row.first()
+  }
+
+  pub(super) fn take_first(&mut self) {
+    self.row.take_first();
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) fn len(&self) -> usize {
+    self.row.len()
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) fn room(&self) -> usize {
+    self.row.room()
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) const fn asked(&self) -> usize {
+    self.row.asked()
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) fn iter(&self) -> impl Iterator<Item = &Refusal> {
+    self.row.iter()
+  }
+}
+
+/// How many frames without a use the peer may still send. Each whole second gives one back.
+pub(super) struct Patience {
+  left: u32,
+  /// So many seconds of the connection have been counted.
+  seconds: u64,
+}
+
+impl Patience {
+  pub(super) const fn new() -> Self {
+    Self {
+      left: MOST_USELESS,
+      seconds: 0,
+    }
+  }
+
+  /// Another one has come, `seconds` behind the beginning. `false`: that was one too many.
+  pub(super) fn bears(&mut self, seconds: u64) -> bool {
+    let more = seconds.saturating_sub(self.seconds);
+    self.seconds = self.seconds.max(seconds);
+    self.left = u32::try_from(more)
+      .unwrap_or(MOST_USELESS)
+      .saturating_add(self.left)
+      .min(MOST_USELESS);
+
+    match self.left.checked_sub(1) {
+      Some(left) => {
+        self.left = left;
+        true
+      }
+      None => false,
+    }
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) const fn left(&self) -> u32 {
+    self.left
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) const fn seconds(&self) -> u64 {
+    self.seconds
+  }
+}
