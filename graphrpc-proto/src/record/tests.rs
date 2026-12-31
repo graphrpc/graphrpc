@@ -1048,6 +1048,30 @@ fn takes_has_the_least() {
 }
 
 #[test]
+fn a_hello_prints_no_credentials() {
+  // Three octets whose numbers stand nowhere else.
+  let who = [201, 202, 203];
+  let hello = Hello {
+    flavors: List::of(&[b"groto/1"]),
+    calls: Some(17),
+    who: Some(&who),
+    schema: Some(&[0x5d; 8]),
+    ..Hello::default()
+  };
+  for text in [format!("{hello:?}"), format!("{hello:#?}")] {
+    assert!(text.contains("who: Some("), "{text}");
+    for octet in who {
+      assert!(!text.contains(&octet.to_string()), "{text}");
+    }
+  }
+
+  let text = format!("{hello:?}");
+  assert!(text.contains("calls: Some(17)"), "{text}");
+  assert!(text.contains("schema: Some([93, 93"), "{text}");
+  assert!(format!("{:?}", Hello::default()).contains("who: None"));
+}
+
+#[test]
 fn writing_into_less_room() {
   for ex in exchange_bodies() {
     match ex {
