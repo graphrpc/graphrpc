@@ -39,7 +39,7 @@ pub use time::Instant;
 pub use trace::{
   EndTrace, InputTrace, MessageBreakTrace, MessageTrace, OutputTrace, PipeBreakTrace, ProgramTrace,
   ReadPauseTrace, SimError, SimErrorKind, SimReport, StreamInputTrace, StreamOutputTrace,
-  StreamSignal, TimeJumpTrace, TraceEvent, TraceKind,
+  StreamSignal, SweepSummary, TimeJumpTrace, TraceEvent, TraceKind,
 };
 
 #[cfg(test)]

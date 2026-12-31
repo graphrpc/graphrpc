@@ -8,10 +8,10 @@ use std::collections::VecDeque;
 use crate::{
   EndReason, EndStatus, EndTrace, Input, InputNeed, InputTrace, Instant, Left, Machine, MemoryGate,
   OutputNeed, OutputTrace, PipeBreakTrace, ProgramAction, ProgramTrace, ReadPauseTrace, Rng, Side,
-  SimError, SimErrorKind, SimReport, TimeJumpTrace, Took, TraceEvent, TraceKind,
+  SimError, SimErrorKind, SimReport, SweepSummary, TimeJumpTrace, Took, TraceEvent, TraceKind,
   rules::{
-    DoneActivity, Obligations, alloc_scratch, draw_program_action, duration_from_nanos_u128,
-    guard_done, owed_reason, random_duration,
+    DoneActivity, Obligations, alloc_scratch, check_machines, compare_runs, draw_program_action,
+    duration_from_nanos_u128, guard_done, owed_reason, random_duration,
   },
 };
 
@@ -442,6 +442,59 @@ impl PipeSim {
     Ok((client, server, report))
   }
 
+  /// Runs the same `seed` twice with freshly constructed peers and compares final state digests,
+  /// marks, and event traces.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SimErrorKind::NonDeterministic`] if the two runs diverge, or any [`SimError`]
+  /// returned by [`PipeSim::run`].
+  pub fn run_twice<C, S, F>(
+    seed: u64,
+    config: &PipeConfig,
+    mut make: F,
+  ) -> Result<SimReport, SimError>
+  where
+    C: Machine,
+    S: Machine,
+    F: FnMut() -> (C, S),
+  {
+    let (mut c1, mut s1) = make();
+    let r1 = Self::run(seed, config, &mut c1, &mut s1)?;
+    let (mut c2, mut s2) = make();
+    let r2 = Self::run(seed, config, &mut c2, &mut s2)?;
+    compare_runs(seed, r1, r2)
+  }
+
+  /// Runs a sweep of `seeds`, checking machine invariants after every step and returning a
+  /// [`SweepSummary`] reporting which bits of `expected_marks` were never set.
+  ///
+  /// # Errors
+  ///
+  /// Stops on the first failing seed and returns its [`SimError`].
+  pub fn run_seeds<C, S, I, F>(
+    seeds: I,
+    config: &PipeConfig,
+    expected_marks: u128,
+    mut make: F,
+  ) -> Result<SweepSummary, SimError>
+  where
+    C: Machine,
+    S: Machine,
+    I: IntoIterator<Item = u64>,
+    F: FnMut(u64) -> (C, S),
+  {
+    let mut seeds_run = 0usize;
+    let mut marks_seen = 0u128;
+    for seed in seeds {
+      let (mut client, mut server) = make(seed);
+      let report = Self::run(seed, config, &mut client, &mut server)?;
+      seeds_run += 1;
+      marks_seen |= report.marks();
+    }
+    Ok(SweepSummary::new(seeds_run, marks_seen, expected_marks))
+  }
+
   /// Runs `client` and `server` against each other over an ordered lossless pipe driven by `seed`.
   ///
   /// Equal `seed` and `config` with deterministic machines produce identical [`SimReport::trace`]
@@ -517,6 +570,8 @@ impl PipeSim {
         TraceKind::PipeBreak(PipeBreakTrace::new(0)),
       ));
     }
+
+    check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
 
     loop {
       c2s.deliver_due(now);
@@ -706,6 +761,7 @@ impl PipeSim {
             TraceKind::TimeJump(TimeJumpTrace::new(now, target)),
           ));
           now = target;
+          check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
           continue;
         }
 
@@ -753,13 +809,14 @@ impl PipeSim {
           ));
         }
 
-        return Ok(SimReport::new(
-          now,
-          steps,
-          client_octets,
-          server_octets,
-          trace,
-        ));
+        return Ok(
+          SimReport::new(now, steps, client_octets, server_octets, trace).with_observations(
+            client.digest(),
+            server.digest(),
+            client.marks(),
+            server.marks(),
+          ),
+        );
       }
 
       if steps >= config.max_steps {
@@ -1144,6 +1201,8 @@ impl PipeSim {
           ));
         }
       }
+
+      check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
     }
   }
 }

@@ -341,4 +341,28 @@ pub trait Machine {
   fn is_owed(&self) -> bool {
     false
   }
+
+  /// Checks internal state invariants after each simulation step.
+  ///
+  /// Returning `Err` stops the simulation immediately with
+  /// [`SimErrorKind::InvariantViolated`](crate::SimErrorKind::InvariantViolated), reporting the
+  /// seed, step number, side, and diagnostic message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error string describing the broken invariant.
+  fn check(&self) -> Result<(), String> {
+    Ok(())
+  }
+
+  /// Returns a deterministic 64-bit digest of the machine's state (independent of pointer width
+  /// and hash randomization) for cross-run comparison.
+  fn digest(&self) -> u64 {
+    0
+  }
+
+  /// Returns a bitmask of rare execution paths ("marks") reached by this machine during the run.
+  fn marks(&self) -> u128 {
+    0
+  }
 }

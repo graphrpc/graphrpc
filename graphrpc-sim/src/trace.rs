@@ -383,6 +383,10 @@ pub enum SimErrorKind {
   /// A machine violated the carrier contract (out-of-bounds count, activity after `Done`, or
   /// illegal stream operation).
   InvalidProgress,
+  /// A machine's `check` hook reported a broken state invariant.
+  InvariantViolated,
+  /// Two runs of the same seed produced different traces, marks, or final state digests.
+  NonDeterministic,
 }
 
 /// Error returned when a simulation hangs, hits its step limit, or observes a machine violation.
@@ -471,6 +475,8 @@ impl fmt::Display for SimError {
       SimErrorKind::Hang => "simulation hung while progress was still owed",
       SimErrorKind::StepLimitExceeded => "simulation exceeded maximum step count",
       SimErrorKind::InvalidProgress => "machine violated carrier contract",
+      SimErrorKind::InvariantViolated => "machine invariant check failed",
+      SimErrorKind::NonDeterministic => "simulation produced non-deterministic results",
     };
     match &self.detail {
       Some(detail) => write!(
@@ -489,6 +495,15 @@ impl fmt::Display for SimError {
 
 impl core::error::Error for SimError {}
 
+const fn combine_digests(client: u64, server: u64) -> u64 {
+  let x = client
+    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    .wrapping_add(server.rotate_left(31))
+    ^ 0xbf58_476d_1ce4_e5b9;
+  let y = (x ^ (x >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  y ^ (y >> 31)
+}
+
 /// Summary of a completed simulation run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SimReport {
@@ -496,6 +511,10 @@ pub struct SimReport {
   steps: usize,
   client_octets: u64,
   server_octets: u64,
+  client_digest: u64,
+  server_digest: u64,
+  client_marks: u128,
+  server_marks: u128,
   trace: Vec<TraceEvent>,
 }
 
@@ -513,8 +532,28 @@ impl SimReport {
       steps,
       client_octets,
       server_octets,
+      client_digest: 0,
+      server_digest: 0,
+      client_marks: 0,
+      server_marks: 0,
       trace,
     }
+  }
+
+  /// Attaches final peer state digests and reached mark bitmasks to this report.
+  #[must_use]
+  pub const fn with_observations(
+    mut self,
+    client_digest: u64,
+    server_digest: u64,
+    client_marks: u128,
+    server_marks: u128,
+  ) -> Self {
+    self.client_digest = client_digest;
+    self.server_digest = server_digest;
+    self.client_marks = client_marks;
+    self.server_marks = server_marks;
+    self
   }
 
   /// Returns the final virtual timestamp of the run.
@@ -537,8 +576,125 @@ impl SimReport {
     self.server_octets
   }
 
+  /// Returns the final 64-bit state digest reported by the client machine.
+  pub const fn client_digest(&self) -> u64 {
+    self.client_digest
+  }
+
+  /// Returns the final 64-bit state digest reported by the server machine.
+  pub const fn server_digest(&self) -> u64 {
+    self.server_digest
+  }
+
+  /// Returns a combined deterministic 64-bit digest over both peer digests.
+  pub const fn digest(&self) -> u64 {
+    combine_digests(self.client_digest, self.server_digest)
+  }
+
+  /// Returns the mark bitmask reported by the client machine.
+  pub const fn client_marks(&self) -> u128 {
+    self.client_marks
+  }
+
+  /// Returns the mark bitmask reported by the server machine.
+  pub const fn server_marks(&self) -> u128 {
+    self.server_marks
+  }
+
+  /// Returns the union of marks reported by both peers (`client_marks | server_marks`).
+  pub const fn marks(&self) -> u128 {
+    self.client_marks | self.server_marks
+  }
+
   /// Returns the deterministic trace of events recorded during the run.
   pub fn trace(&self) -> &[TraceEvent] {
     &self.trace
+  }
+}
+
+/// Coverage summary across a multi-seed simulation sweep, reporting which expected marks were
+/// never set.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SweepSummary {
+  seeds_run: usize,
+  marks_seen: u128,
+  expected_marks: u128,
+}
+
+impl SweepSummary {
+  /// Creates a [`SweepSummary`] for `seeds_run` runs observing `marks_seen` against
+  /// `expected_marks`.
+  pub const fn new(seeds_run: usize, marks_seen: u128, expected_marks: u128) -> Self {
+    Self {
+      seeds_run,
+      marks_seen,
+      expected_marks,
+    }
+  }
+
+  /// Returns how many seeds ran to completion.
+  pub const fn seeds_run(&self) -> usize {
+    self.seeds_run
+  }
+
+  /// Returns the union of all marks observed across every run.
+  pub const fn marks_seen(&self) -> u128 {
+    self.marks_seen
+  }
+
+  /// Returns the bitmask of marks expected to be reached.
+  pub const fn expected_marks(&self) -> u128 {
+    self.expected_marks
+  }
+
+  /// Returns the bitmask of expected marks that were never set (`expected_marks & !marks_seen`).
+  pub const fn missing_marks(&self) -> u128 {
+    self.expected_marks & !self.marks_seen
+  }
+
+  /// Returns `true` if every bit in `expected_marks` was set in at least one run.
+  pub const fn all_marks_hit(&self) -> bool {
+    self.missing_marks() == 0
+  }
+
+  /// Returns the sorted bit positions (`0..128`) of expected marks that were never set.
+  pub fn missing_mark_bits(&self) -> Vec<u32> {
+    let mut missing = self.missing_marks();
+    let mut bits = Vec::new();
+    while missing != 0 {
+      let bit = missing.trailing_zeros();
+      bits.push(bit);
+      missing &= missing - 1;
+    }
+    bits
+  }
+
+  /// Returns the names from `mark_names` (indexed by bit position `0..128`) corresponding to
+  /// expected marks that were never set.
+  pub fn missing_mark_names<'a>(&self, mark_names: &'a [&'a str]) -> Vec<&'a str> {
+    self
+      .missing_mark_bits()
+      .into_iter()
+      .filter_map(|bit| mark_names.get(bit as usize).copied())
+      .collect()
+  }
+}
+
+impl fmt::Display for SweepSummary {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let missing = self.missing_mark_bits();
+    if missing.is_empty() {
+      write!(
+        f,
+        "ran {} seeds; all expected marks hit ({:#034x})",
+        self.seeds_run, self.marks_seen
+      )
+    } else {
+      write!(
+        f,
+        "ran {} seeds; missing mark bits {:?} (seen {:#034x}, expected {:#034x})",
+        self.seeds_run, missing, self.marks_seen, self.expected_marks
+      )
+    }
   }
 }

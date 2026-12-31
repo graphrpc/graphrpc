@@ -17,7 +17,7 @@
 
 use core::time::Duration;
 
-use crate::{ProgramAction, Rng, Side, SimError, SimErrorKind, TraceEvent};
+use crate::{ProgramAction, Rng, Side, SimError, SimErrorKind, SimReport, TraceEvent};
 
 /// Maximum scratch buffer size allocated by a simulator (16 MiB).
 ///
@@ -156,6 +156,90 @@ pub(crate) fn guard_done(
   }
 
   Ok(())
+}
+
+/// Runs both peers' `check` hooks after a step, stopping immediately with seed and step on any
+/// broken invariant.
+pub(crate) fn check_machines(
+  client_check: Result<(), String>,
+  server_check: Result<(), String>,
+  seed: u64,
+  at: crate::Instant,
+  steps: usize,
+  trace: &[TraceEvent],
+) -> Result<(), SimError> {
+  if let Err(msg) = client_check {
+    return Err(SimError::with_detail(
+      SimErrorKind::InvariantViolated,
+      seed,
+      at,
+      steps,
+      format!("client invariant failed: {msg}"),
+      trace.to_vec(),
+    ));
+  }
+  if let Err(msg) = server_check {
+    return Err(SimError::with_detail(
+      SimErrorKind::InvariantViolated,
+      seed,
+      at,
+      steps,
+      format!("server invariant failed: {msg}"),
+      trace.to_vec(),
+    ));
+  }
+  Ok(())
+}
+
+/// Compares two completed runs of the same `seed` for identical state digests, marks, and traces.
+pub(crate) fn compare_runs(
+  seed: u64,
+  first: SimReport,
+  second: SimReport,
+) -> Result<SimReport, SimError> {
+  if first.client_digest() != second.client_digest()
+    || first.server_digest() != second.server_digest()
+  {
+    return Err(SimError::with_detail(
+      SimErrorKind::NonDeterministic,
+      seed,
+      first.at(),
+      first.steps(),
+      format!(
+        "state digest mismatch: run 1=({:#018x}, {:#018x}), run 2=({:#018x}, {:#018x})",
+        first.client_digest(),
+        first.server_digest(),
+        second.client_digest(),
+        second.server_digest(),
+      ),
+      first.trace().to_vec(),
+    ));
+  }
+  if first.marks() != second.marks() {
+    return Err(SimError::with_detail(
+      SimErrorKind::NonDeterministic,
+      seed,
+      first.at(),
+      first.steps(),
+      format!(
+        "marks mismatch: run 1={:#034x}, run 2={:#034x}",
+        first.marks(),
+        second.marks(),
+      ),
+      first.trace().to_vec(),
+    ));
+  }
+  if first.trace() != second.trace() {
+    return Err(SimError::with_detail(
+      SimErrorKind::NonDeterministic,
+      seed,
+      first.at(),
+      first.steps(),
+      "trace mismatch between repeated runs of the same seed",
+      first.trace().to_vec(),
+    ));
+  }
+  Ok(first)
 }
 
 /// Draws one of the four seed-driven program steps uniformly.

@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::{
   EndReason, EndStatus, EndTrace, Ended, Input, InputNeed, Instant, Left, MemoryGate, OutputNeed,
   ProgramAction, ProgramTrace, ReadPauseTrace, Rng, Side, SimError, SimErrorKind, SimReport,
-  StreamInputTrace, StreamOutputTrace, StreamSignal, TimeJumpTrace, Took, TraceEvent, TraceKind,
+  StreamInputTrace, StreamOutputTrace, StreamSignal, SweepSummary, TimeJumpTrace, Took, TraceEvent,
+  TraceKind,
   rules::{
-    DoneActivity, Obligations, alloc_scratch, draw_program_action, guard_done, owed_reason,
-    random_duration,
+    DoneActivity, Obligations, alloc_scratch, check_machines, compare_runs, draw_program_action,
+    guard_done, owed_reason, random_duration,
   },
 };
 
@@ -216,6 +217,30 @@ pub trait StreamMachine {
   /// Returns `true` if this machine still expects further progress before a run may conclude.
   fn is_owed(&self) -> bool {
     false
+  }
+
+  /// Checks internal state invariants after each simulation step.
+  ///
+  /// Returning `Err` stops the simulation immediately with
+  /// [`SimErrorKind::InvariantViolated`], reporting the seed, step number, side, and diagnostic
+  /// message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error string describing the broken invariant.
+  fn check(&self) -> Result<(), String> {
+    Ok(())
+  }
+
+  /// Returns a deterministic 64-bit digest of the machine's state (independent of pointer width
+  /// and hash randomization) for cross-run comparison.
+  fn digest(&self) -> u64 {
+    0
+  }
+
+  /// Returns a bitmask of rare execution paths ("marks") reached by this machine during the run.
+  fn marks(&self) -> u128 {
+    0
   }
 }
 
@@ -624,6 +649,59 @@ impl StreamSim {
     Ok((client, server, report))
   }
 
+  /// Runs the same `seed` twice with freshly constructed peers and compares final state digests,
+  /// marks, and event traces.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SimErrorKind::NonDeterministic`] if the two runs diverge, or any [`SimError`]
+  /// returned by [`StreamSim::run`].
+  pub fn run_twice<C, S, F>(
+    seed: u64,
+    config: &StreamConfig,
+    mut make: F,
+  ) -> Result<SimReport, SimError>
+  where
+    C: StreamMachine,
+    S: StreamMachine,
+    F: FnMut() -> (C, S),
+  {
+    let (mut c1, mut s1) = make();
+    let r1 = Self::run(seed, config, &mut c1, &mut s1)?;
+    let (mut c2, mut s2) = make();
+    let r2 = Self::run(seed, config, &mut c2, &mut s2)?;
+    compare_runs(seed, r1, r2)
+  }
+
+  /// Runs a sweep of `seeds`, checking machine invariants after every step and returning a
+  /// [`SweepSummary`] reporting which bits of `expected_marks` were never set.
+  ///
+  /// # Errors
+  ///
+  /// Stops on the first failing seed and returns its [`SimError`].
+  pub fn run_seeds<C, S, I, F>(
+    seeds: I,
+    config: &StreamConfig,
+    expected_marks: u128,
+    mut make: F,
+  ) -> Result<SweepSummary, SimError>
+  where
+    C: StreamMachine,
+    S: StreamMachine,
+    I: IntoIterator<Item = u64>,
+    F: FnMut(u64) -> (C, S),
+  {
+    let mut seeds_run = 0usize;
+    let mut marks_seen = 0u128;
+    for seed in seeds {
+      let (mut client, mut server) = make(seed);
+      let report = Self::run(seed, config, &mut client, &mut server)?;
+      seeds_run += 1;
+      marks_seen |= report.marks();
+    }
+    Ok(SweepSummary::new(seeds_run, marks_seen, expected_marks))
+  }
+
   /// Runs `client` and `server` over independent bidirectional and one-way ordered streams driven
   /// by `seed`.
   ///
@@ -686,6 +764,8 @@ impl StreamSim {
     let max_chunk_cap = input_buf.len();
     let mut writable = Vec::new();
     let mut actions = Vec::new();
+
+    check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
 
     loop {
       // Rule 2: once a peer has returned `EndStatus::Done`, it is asked nothing and may do
@@ -762,6 +842,7 @@ impl StreamSim {
             trace.clone(),
           )
         })?;
+        check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
         continue;
       }
 
@@ -798,6 +879,7 @@ impl StreamSim {
             trace.clone(),
           )
         })?;
+        check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
         continue;
       }
 
@@ -1050,6 +1132,7 @@ impl StreamSim {
             TraceKind::TimeJump(TimeJumpTrace::new(now, target)),
           ));
           now = target;
+          check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
           continue;
         }
 
@@ -1130,13 +1213,14 @@ impl StreamSim {
           ));
         }
 
-        return Ok(SimReport::new(
-          now,
-          steps,
-          client_octets,
-          server_octets,
-          trace,
-        ));
+        return Ok(
+          SimReport::new(now, steps, client_octets, server_octets, trace).with_observations(
+            client.digest(),
+            server.digest(),
+            client.marks(),
+            server.marks(),
+          ),
+        );
       }
 
       if steps >= config.max_steps {
@@ -1603,6 +1687,8 @@ impl StreamSim {
           ));
         }
       }
+
+      check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
     }
   }
 }

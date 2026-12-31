@@ -3868,3 +3868,522 @@ fn extreme_buffer_config_values_do_not_panic() {
   StreamSim::run(17, &stream_cfg, &mut sc, &mut ss).expect("extreme stream config succeeds");
   assert_eq!(sc.received.get(&s0), Some(&payload));
 }
+
+// ── Simulator hooks: check after every step, run_twice digest check, run_seeds marks ───────
+
+#[test]
+fn check_hook_stops_immediately_with_seed_and_step_across_all_carriers() {
+  struct InvariantBreakServer {
+    octets_seen: usize,
+    fail_after: usize,
+  }
+
+  impl Machine for InvariantBreakServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          self.octets_seen += b.len();
+          Took::ready(b.len())
+        }
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      Left::closed(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn check(&self) -> Result<(), String> {
+      if self.octets_seen >= self.fail_after {
+        return Err(format!("count {} exceeded limit", self.octets_seen));
+      }
+      Ok(())
+    }
+  }
+
+  impl StreamMachine for InvariantBreakServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          self.octets_seen += b.len();
+          Took::ready(b.len())
+        }
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn check(&self) -> Result<(), String> {
+      if self.octets_seen >= self.fail_after {
+        return Err(format!("count {} exceeded limit", self.octets_seen));
+      }
+      Ok(())
+    }
+  }
+
+  // PipeSim stops right on the step that violates server.check().
+  let pipe_cfg = PipeConfig::new()
+    .with_delay(Duration::ZERO)
+    .with_max_chunk(2)
+    .with_max_write_room(2);
+  let mut pc = EchoClient::new(b"abcdef".to_vec());
+  pc.expected_len = 0;
+  let mut ps = InvariantBreakServer {
+    octets_seen: 0,
+    fail_after: 2,
+  };
+  let perr = PipeSim::run(404, &pipe_cfg, &mut pc, &mut ps).unwrap_err();
+  assert_eq!(perr.kind(), SimErrorKind::InvariantViolated);
+  assert_eq!(perr.seed(), 404);
+  assert!(perr.steps() >= 1);
+  assert!(
+    perr
+      .detail()
+      .is_some_and(|d| d.contains("server invariant failed"))
+  );
+  assert!(perr.to_string().contains("seed 404"));
+
+  // MessageSim stops right on the step that violates server.check().
+  let msg_cfg = MessageConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut mc = MessageEchoClient::new(vec![b"ab".to_vec(), b"cd".to_vec()]);
+  mc.expected_count = 0;
+  let mut ms = InvariantBreakServer {
+    octets_seen: 0,
+    fail_after: 2,
+  };
+  let merr = MessageSim::run(405, &msg_cfg, &mut mc, &mut ms).unwrap_err();
+  assert_eq!(merr.kind(), SimErrorKind::InvariantViolated);
+  assert_eq!(merr.seed(), 405);
+  assert!(merr.steps() >= 1);
+
+  // StreamSim stops right on the step that violates server.check().
+  let stream_cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut sc = MultiStreamClient::new(&[], &[(StreamId::client_uni(0), b"abcd")]);
+  let mut ss = InvariantBreakServer {
+    octets_seen: 0,
+    fail_after: 2,
+  };
+  let serr = StreamSim::run(406, &stream_cfg, &mut sc, &mut ss).unwrap_err();
+  assert_eq!(serr.kind(), SimErrorKind::InvariantViolated);
+  assert_eq!(serr.seed(), 406);
+  assert!(serr.steps() >= 1);
+}
+
+#[test]
+fn run_twice_compares_digests_and_catches_divergence_across_all_carriers() {
+  struct DigestServer {
+    digest_value: u64,
+    marks_value: u128,
+    received: usize,
+    peer_eof: bool,
+  }
+
+  impl Machine for DigestServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          self.received += b.len();
+          Took::ready(b.len())
+        }
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.peer_eof = true;
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      if self.peer_eof {
+        Left::closed(0)
+      } else {
+        Left::idle(0)
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn digest(&self) -> u64 {
+      self.digest_value ^ (self.received as u64)
+    }
+
+    fn marks(&self) -> u128 {
+      self.marks_value
+    }
+  }
+
+  impl StreamMachine for DigestServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          self.received += b.len();
+          Took::ready(b.len())
+        }
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn digest(&self) -> u64 {
+      self.digest_value ^ (self.received as u64)
+    }
+
+    fn marks(&self) -> u128 {
+      self.marks_value
+    }
+  }
+
+  // Deterministic run_twice succeeds and reports non-zero digest.
+  let pipe_cfg = PipeConfig::new().with_delay(Duration::ZERO);
+  let ok_pipe = PipeSim::run_twice(501, &pipe_cfg, || {
+    let mut c = EchoClient::new(b"hello".to_vec());
+    c.expected_len = 0;
+    let s = DigestServer {
+      digest_value: 0x1234_5678,
+      marks_value: 1 << 2,
+      received: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .expect("deterministic pipe run_twice succeeds");
+  assert_eq!(ok_pipe.server_digest(), 0x1234_5678 ^ 5);
+  assert_eq!(ok_pipe.marks(), 1 << 2);
+
+  // Divergent digest on second run is caught as NonDeterministic on PipeSim.
+  let mut run_idx = 0u64;
+  let pipe_err = PipeSim::run_twice(502, &pipe_cfg, || {
+    run_idx += 1;
+    let mut c = EchoClient::new(b"hello".to_vec());
+    c.expected_len = 0;
+    let s = DigestServer {
+      digest_value: run_idx,
+      marks_value: 0,
+      received: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .unwrap_err();
+  assert_eq!(pipe_err.kind(), SimErrorKind::NonDeterministic);
+  assert_eq!(pipe_err.seed(), 502);
+
+  // MessageSim run_twice catches divergent digests too.
+  let msg_cfg = MessageConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let mut msg_idx = 0u64;
+  let msg_err = MessageSim::run_twice(503, &msg_cfg, || {
+    msg_idx += 1;
+    let mut c = MessageEchoClient::new(vec![b"hello".to_vec()]);
+    c.expected_count = 0;
+    let s = DigestServer {
+      digest_value: msg_idx,
+      marks_value: 0,
+      received: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .unwrap_err();
+  assert_eq!(msg_err.kind(), SimErrorKind::NonDeterministic);
+  assert_eq!(msg_err.seed(), 503);
+
+  // StreamSim run_twice passes when deterministic and catches divergent digests.
+  let stream_cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  StreamSim::run_twice(504, &stream_cfg, || {
+    let c = MultiStreamClient::new(&[], &[(StreamId::client_uni(0), b"hello")]);
+    let s = DigestServer {
+      digest_value: 0xfeed_face,
+      marks_value: 1 << 5,
+      received: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .expect("deterministic stream run_twice succeeds");
+
+  let mut stream_idx = 0u64;
+  let stream_err = StreamSim::run_twice(505, &stream_cfg, || {
+    stream_idx += 1;
+    let c = MultiStreamClient::new(&[], &[(StreamId::client_uni(0), b"hello")]);
+    let s = DigestServer {
+      digest_value: stream_idx,
+      marks_value: 0,
+      received: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .unwrap_err();
+  assert_eq!(stream_err.kind(), SimErrorKind::NonDeterministic);
+  assert_eq!(stream_err.seed(), 505);
+}
+
+#[test]
+fn run_seeds_summary_reports_which_marks_were_never_set() {
+  const MARK_SMALL_CHUNK: u128 = 1 << 0;
+  const MARK_BIG_CHUNK: u128 = 1 << 1;
+  const MARK_NEVER_HIT: u128 = 1 << 2;
+  const MARK_NAMES: &[&str] = &["small_chunk", "big_chunk", "never_hit"];
+
+  struct MarkedServer {
+    marks: u128,
+    peer_eof: bool,
+  }
+
+  impl Machine for MarkedServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          if b.len() <= 2 {
+            self.marks |= MARK_SMALL_CHUNK;
+          } else {
+            self.marks |= MARK_BIG_CHUNK;
+          }
+          Took::ready(b.len())
+        }
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.peer_eof = true;
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+      if self.peer_eof {
+        Left::closed(0)
+      } else {
+        Left::idle(0)
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn marks(&self) -> u128 {
+      self.marks
+    }
+  }
+
+  impl StreamMachine for MarkedServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          if b.len() <= 2 {
+            self.marks |= MARK_SMALL_CHUNK;
+          } else {
+            self.marks |= MARK_BIG_CHUNK;
+          }
+          Took::ready(b.len())
+        }
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn marks(&self) -> u128 {
+      self.marks
+    }
+  }
+
+  let expected_all = MARK_SMALL_CHUNK | MARK_BIG_CHUNK | MARK_NEVER_HIT;
+  let pipe_cfg = PipeConfig::new()
+    .with_delay(Duration::ZERO)
+    .with_max_chunk(8)
+    .with_max_write_room(8);
+
+  let summary = PipeSim::run_seeds(1u64..=20, &pipe_cfg, expected_all, |_seed| {
+    let mut c = EchoClient::new(b"0123456789abcdef".to_vec());
+    c.expected_len = 0;
+    let s = MarkedServer {
+      marks: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .expect("pipe seed sweep completes");
+  assert_eq!(summary.seeds_run(), 20);
+  assert!(!summary.all_marks_hit());
+  assert_eq!(summary.missing_marks(), MARK_NEVER_HIT);
+  assert_eq!(summary.missing_mark_bits(), vec![2]);
+  assert_eq!(summary.missing_mark_names(MARK_NAMES), vec!["never_hit"]);
+  assert!(summary.to_string().contains("missing mark bits [2]"));
+
+  let covered = PipeSim::run_seeds(
+    1u64..=20,
+    &pipe_cfg,
+    MARK_SMALL_CHUNK | MARK_BIG_CHUNK,
+    |_seed| {
+      let mut c = EchoClient::new(b"0123456789abcdef".to_vec());
+      c.expected_len = 0;
+      let s = MarkedServer {
+        marks: 0,
+        peer_eof: false,
+      };
+      (c, s)
+    },
+  )
+  .expect("pipe seed sweep hits expected marks");
+  assert!(covered.all_marks_hit());
+  assert_eq!(covered.missing_marks(), 0);
+  assert!(covered.missing_mark_bits().is_empty());
+
+  // MessageSim sweep: 1-byte and 4-byte messages hit both chunk marks; bit 2 stays missing.
+  let msg_cfg = MessageConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let msg_summary = MessageSim::run_seeds(1u64..=5, &msg_cfg, expected_all, |_seed| {
+    let mut c = MessageEchoClient::new(vec![b"x".to_vec(), b"wxyz".to_vec()]);
+    c.expected_count = 0;
+    let s = MarkedServer {
+      marks: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .expect("message seed sweep completes");
+  assert_eq!(msg_summary.seeds_run(), 5);
+  assert_eq!(msg_summary.missing_marks(), MARK_NEVER_HIT);
+
+  // StreamSim sweep: hits small and big chunks across 20 seeds; bit 2 stays missing.
+  let stream_cfg = StreamConfig::new()
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_max_chunk(8)
+    .with_max_write_room(8);
+  let stream_summary = StreamSim::run_seeds(1u64..=20, &stream_cfg, expected_all, |_seed| {
+    let c = MultiStreamClient::new(&[], &[(StreamId::client_uni(0), b"0123456789abcdef")]);
+    let s = MarkedServer {
+      marks: 0,
+      peer_eof: false,
+    };
+    (c, s)
+  })
+  .expect("stream seed sweep completes");
+  assert_eq!(stream_summary.seeds_run(), 20);
+  assert_eq!(stream_summary.missing_marks(), MARK_NEVER_HIT);
+}
