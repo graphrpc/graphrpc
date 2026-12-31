@@ -115,7 +115,7 @@ impl Refusal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Place {
   Free,
-  /// Not before one has gone.
+  /// Not before one has gone, however often it is asked.
   Full,
   /// There is no memory for a single one.
   Never,
@@ -182,6 +182,11 @@ impl Refusals {
   #[cfg(any(feature = "simulation", test))]
   pub(super) const fn asked(&self) -> usize {
     self.row.asked()
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) const fn is_refused(&self) -> bool {
+    self.row.is_refused()
   }
 
   #[cfg(any(feature = "simulation", test))]

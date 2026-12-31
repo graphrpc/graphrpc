@@ -135,10 +135,16 @@ impl<P: Parts> Own<P> {
   }
 
   /// Makes room for one row more in a table that has fewer than `most`: it doubles, up to `most`.
+  ///
+  /// A table that was refused is full at the length that it has, and nobody is asked again before one
+  /// of its rows has gone. So what comes of it does not hang on how often it is tried.
   pub(crate) fn grow<T>(&mut self, table: &mut Table<T>, most: usize) -> Result<(), NoMemory> {
     let has = table.rows.capacity();
     if table.rows.len() < has {
       return Ok(());
+    }
+    if table.is_refused {
+      return Err(NoMemory);
     }
 
     let more = has.max(FIRST).min(most.saturating_sub(has));
@@ -146,7 +152,9 @@ impl<P: Parts> Own<P> {
       .checked_mul(size_of::<T>())
       .filter(|octets| *octets > 0)
       .ok_or(NoMemory)?;
-    self.ask(octets, || table.rows.try_reserve_exact(more).is_ok())?;
+    let asked = self.ask(octets, || table.rows.try_reserve_exact(more).is_ok());
+    table.is_refused = asked.is_err();
+    asked?;
     table.asked = table.asked.saturating_add(octets);
     Ok(())
   }
@@ -236,6 +244,8 @@ impl Buffer {
 pub(crate) struct Table<T> {
   rows: VecDeque<T>,
   asked: usize,
+  /// More memory was refused, and no row has gone since.
+  is_refused: bool,
 }
 
 impl<T> Table<T> {
@@ -243,6 +253,7 @@ impl<T> Table<T> {
     Self {
       rows: VecDeque::new(),
       asked: 0,
+      is_refused: false,
     }
   }
 
@@ -260,7 +271,9 @@ impl<T> Table<T> {
   }
 
   pub(crate) fn take_first(&mut self) -> Option<T> {
-    self.rows.pop_front()
+    let row = self.rows.pop_front()?;
+    self.is_refused = false;
+    Some(row)
   }
 
   /// Adds a row where [`Own::grow`] has made room for one. Without room it is dropped.
@@ -273,6 +286,11 @@ impl<T> Table<T> {
   #[cfg(any(feature = "simulation", test))]
   pub(crate) const fn asked(&self) -> usize {
     self.asked
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(crate) const fn is_refused(&self) -> bool {
+    self.is_refused
   }
 
   #[cfg(any(feature = "simulation", test))]
