@@ -16,8 +16,8 @@ pub(super) struct Silence<I> {
   asking: Asking<I>,
   /// How many `PING`s have begun. The last one carries this number.
   pings: u64,
-  /// No `PONG` has answered the last one.
-  is_open: bool,
+  /// The number of the latest one that was answered.
+  answered: u64,
   /// Since when something could go, and the carrier has taken nothing.
   lying: Option<I>,
 }
@@ -46,12 +46,17 @@ impl<I: Instant> Silence<I> {
       said: now,
       asking: Asking::No,
       pings: 0,
-      is_open: false,
+      answered: 0,
       lying: None,
     }
   }
 
-  /// Octets have come.
+  /// When the last octet came.
+  pub(super) const fn heard(&self) -> I {
+    self.heard
+  }
+
+  /// Octets have come that had not been there before.
   pub(super) fn hears(&mut self, now: I) {
     self.heard = now;
     match &mut self.asking {
@@ -76,10 +81,11 @@ impl<I: Instant> Silence<I> {
     }
   }
 
-  /// Nothing has come, or nothing has gone, for so long that a `PING` has a use.
-  pub(super) fn is_long(&self, now: I) -> bool {
+  /// Nothing has come, or nothing has gone, for so long that a `PING` has a use. `heard`: when the
+  /// octet in front of that `PING` came.
+  pub(super) fn is_long(&self, now: I, heard: I) -> bool {
     now
-      .checked_duration_since(self.heard.min(self.said))
+      .checked_duration_since(heard.min(self.said))
       .is_some_and(|quiet| quiet >= LONG)
   }
 
@@ -124,7 +130,6 @@ impl<I: Instant> Silence<I> {
     if let Asking::Due { heard } = self.asking {
       self.asking = Asking::Going { heard };
       self.pings = self.pings.wrapping_add(1);
-      self.is_open = true;
     }
   }
 
@@ -140,11 +145,15 @@ impl<I: Instant> Silence<I> {
     heard
   }
 
-  /// A `PONG` has come with these octets: whether it is the first that answers the last `PING`.
+  /// A `PONG` has come with these octets: whether it is the first one for a `PING` of this side.
+  ///
+  /// They come in the order of the `PING`s, and not always before the next one has gone: a way back
+  /// may take longer than the silence that calls for a `PING`.
   pub(super) fn is_answer(&mut self, payload: [u8; Ping::LEN]) -> bool {
-    let is_answer = self.is_open && payload == self.pings.to_le_bytes();
+    let number = u64::from_le_bytes(payload);
+    let is_answer = self.answered < number && number <= self.pings;
     if is_answer {
-      self.is_open = false;
+      self.answered = number;
     }
     is_answer
   }
@@ -168,7 +177,7 @@ impl<I: Instant> Silence<I> {
     digest.flag(heard);
     digest.moment(start, since);
     digest.number(self.pings);
-    digest.flag(self.is_open);
+    digest.number(self.answered);
     digest.moment(start, self.lying);
   }
 }

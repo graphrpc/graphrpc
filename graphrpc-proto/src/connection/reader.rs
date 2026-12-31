@@ -2,7 +2,9 @@
 
 use crate::{
   NoMemory, Parts,
-  frame::{Away, Form, FrameError, Header, PIPE_PREFACE, TopicBody},
+  frame::{
+    Away, Form, FrameError, Header, Kind, MAX_BODY, PIPE_PREFACE, Ping, Pong, Room, Stop, TopicBody,
+  },
   memory::{Buffer, Own},
 };
 
@@ -18,6 +20,36 @@ const FRONT: usize = 32;
 // The longest body of plain numbers needs no memory, and neither do the two of an `AWAY`.
 const _: () = assert!(TopicBody::MAX_LEN <= FRONT && Away::PREFIX_MAX_LEN <= FRONT);
 
+/// The shortest and the longest body that a frame of this kind can have.
+const fn lengths(kind: Kind) -> (usize, usize) {
+  const MOST: usize = MAX_BODY as usize;
+  match kind {
+    // Its version.
+    Kind::Hello => (1, MOST),
+    // One record at least, of two octets at least: what is called, or the code.
+    Kind::Open | Kind::Fail => (2, MOST),
+    Kind::ItemPiece | Kind::EventPiece | Kind::BlobPiece => (1, MOST),
+    Kind::Item | Kind::ItemLast | Kind::End | Kind::Event | Kind::BlobLast => (0, MOST),
+    Kind::Stop => (1, Stop::MAX_LEN),
+    Kind::Room => (1, Room::MAX_LEN),
+    // What it says, and a call.
+    Kind::Topic => (2, TopicBody::MAX_LEN),
+    Kind::Ping => (Ping::LEN, Ping::LEN),
+    Kind::Pong => (Pong::LEN, Pong::LEN),
+    // Its two numbers.
+    Kind::Away => (2, MOST),
+    Kind::Unknown(_) => (0, MOST),
+  }
+}
+
+/// Whether a frame with this head can ever be right. One that cannot is not waited for.
+fn has_a_right_length(header: &Header) -> bool {
+  let (least, most) = lengths(header.kind());
+  let length = header.length() as usize;
+  // `END` has nothing or whole records, and no record is one octet.
+  (least..=most).contains(&length) && !(header.kind() == Kind::End && length == 1)
+}
+
 /// How much of the frame that is coming is there.
 pub(super) struct Reader {
   at: At,
@@ -25,6 +57,9 @@ pub(super) struct Reader {
   few: Few<FRONT>,
   /// Those of a longer body.
   long: Buffer,
+  /// The frame that is coming has ended a long silence. That is judged at its first octet and stands
+  /// from there on, wherever the frame is cut and however long it has to wait.
+  ends_silence: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +85,14 @@ pub(super) enum Keep {
   /// The first [`FRONT`] octets.
   Front,
   Nothing,
+}
+
+/// A frame of which all has come.
+pub(super) struct Come<'a> {
+  pub(super) header: Header,
+  /// It has ended a long silence.
+  pub(super) ends_silence: bool,
+  pub(super) body: Body<'a>,
 }
 
 /// What there is of a body when all of it has come.
@@ -99,6 +142,7 @@ impl Reader {
       at: if preface { At::Preface(0) } else { At::Head },
       few: Few::new(),
       long: Buffer::new(),
+      ends_silence: false,
     }
   }
 
@@ -107,11 +151,33 @@ impl Reader {
     !matches!(self.at, At::Head) || !self.few.is_empty()
   }
 
+  /// The next octet is the first one of a frame.
+  pub(super) const fn begins(&mut self, ends_silence: bool) {
+    self.ends_silence = ends_silence;
+  }
+
   /// The head of the frame that is next, or `None` when its last octet has not come or a body is
   /// still coming. It takes the octets of the head from `rest`.
   ///
   /// A head that was held is given again.
+  ///
+  /// # Errors
+  ///
+  /// What stands there is no head, or one whose length cannot be right.
   pub(super) fn head(
+    &mut self,
+    rest: &mut &[u8],
+    marks: &mut Marks,
+  ) -> Result<Option<Header>, FrameError> {
+    let head = self.any_head(rest, marks)?;
+    match head {
+      Some(header) if !has_a_right_length(&header) => Err(FrameError::InvalidBody),
+      head => Ok(head),
+    }
+  }
+
+  /// The same, whatever length it says.
+  fn any_head(
     &mut self,
     rest: &mut &[u8],
     marks: &mut Marks,
@@ -175,8 +241,8 @@ impl Reader {
     };
   }
 
-  /// The body of the frame that has begun, or `None` when its last octet has not come. It takes the
-  /// octets of the body from `rest`.
+  /// The frame that has begun, or `None` when its last octet has not come. It takes the octets of its
+  /// body from `rest`.
   ///
   /// # Errors
   ///
@@ -187,7 +253,7 @@ impl Reader {
     rest: &mut &'a [u8],
     own: &mut Own<P>,
     marks: &mut Marks,
-  ) -> Result<Option<(Header, Body<'a>)>, Header> {
+  ) -> Result<Option<Come<'a>>, Header> {
     let At::Body { header, keep, left } = &mut self.at else {
       return Ok(None);
     };
@@ -199,8 +265,7 @@ impl Reader {
       if *keep == Keep::All
         && let Some(body) = rest.split_off(..length)
       {
-        self.at = At::Head;
-        return Ok(Some((header, Body::Whole(body))));
+        return Ok(Some(self.whole(header, Body::Whole(body))));
       }
 
       if rest.is_empty() && length > 0 {
@@ -233,8 +298,17 @@ impl Reader {
       Keep::Front => Body::Front(few),
       Keep::Nothing => Body::Gone,
     };
+    Ok(Some(self.whole(header, body)))
+  }
+
+  /// The last octet of a frame has come.
+  fn whole<'a>(&mut self, header: Header, body: Body<'a>) -> Come<'a> {
     self.at = At::Head;
-    Ok(Some((header, body)))
+    Come {
+      header,
+      ends_silence: core::mem::take(&mut self.ends_silence),
+      body,
+    }
   }
 
   #[cfg(any(feature = "simulation", test))]
@@ -290,5 +364,6 @@ impl Reader {
     }
     digest.octets(self.few.as_slice());
     digest.octets(self.long.as_slice());
+    digest.flag(self.ends_silence);
   }
 }

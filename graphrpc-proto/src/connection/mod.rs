@@ -36,6 +36,7 @@ pub use simulation::Broken;
 mod tests;
 
 use life::{Judgement, Life};
+use marks::Mark;
 use reader::{Keep, Reader};
 use writer::Writer;
 
@@ -56,7 +57,7 @@ pub enum Input<'i> {
   Octets(&'i mut [u8]),
   /// A message ends here. Of octets without borders this is never said.
   Border,
-  /// The octets of the peer have ended, and none will come any more.
+  /// The octets of the peer have ended. All of them have been taken, and none will come any more.
   End,
 }
 
@@ -75,8 +76,9 @@ pub struct Took {
 pub enum Then {
   /// All were taken, and more may come.
   More,
-  /// No more is taken now. What is left is offered again when [`Connection::output`],
-  /// [`Connection::run`] or a call of the program has been made.
+  /// No more is taken now. What is left is offered again, from its first octet on and perhaps with
+  /// more behind it, when [`Connection::output`], [`Connection::run`] or a call of the program has
+  /// been made.
   NotYet,
   /// No octet is taken any more.
   Never,
@@ -103,7 +105,8 @@ pub enum Ending {
   /// pipe is closed while octets of the peer still lie in it, the peer may never see the last ones
   /// of this side, and these say why the connection ends.
   Linger,
-  /// Reset it, so that the peer does not take what was cut for whole.
+  /// Reset it, so that the peer does not take what was cut for whole. The call that says so first has
+  /// written what still fitted, and none behind it writes anything.
   Abort,
 }
 
@@ -281,6 +284,8 @@ pub struct Pipe {
   writer: Writer,
   /// How many octets of the message that is coming have been taken. Octets without borders have none.
   message: usize,
+  /// So many of the octets that come next have been offered before, and were not taken.
+  seen: usize,
 }
 
 impl Form for Pipe {}
@@ -316,6 +321,7 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
         reader: Reader::new(has_preface),
         writer: Writer::new(has_preface),
         message: 0,
+        seen: 0,
       },
       life: Life::new(<R as sealed::OfRole>::said(options), parts, now)?,
       role: PhantomData,
@@ -324,9 +330,13 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
 
   /// Takes what the carrier has.
   ///
-  /// Octets may be cut anywhere. Those that are not taken stay with the carrier, and [`Took::then`]
-  /// says when they are offered again. [`Then::NotYet`] is rare: 16 `PONG`s wait to be written, or
-  /// 1,024 refusals or as many as there is memory for, and the peer has sent more that asks for one.
+  /// Octets may be cut anywhere, and that changes nothing of what becomes of them. Those that are not
+  /// taken stay with the carrier, and [`Took::then`] says when they are offered again.
+  /// [`Then::NotYet`] is rare: 16 `PONG`s wait to be written, or 1,024 refusals or as many as there is
+  /// memory for, and the peer has sent more that asks for one.
+  ///
+  /// Octets that are offered again are no new sign of life. More behind them is one, so whoever still
+  /// reads meanwhile offers all that it has.
   ///
   /// [`Input::End`] ends the connection. It is in order when one of the two sides had said that it
   /// would leave.
@@ -368,8 +378,12 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
     if !life.is_reading() {
       return (0, false);
     }
-    if !offered.is_empty() {
+
+    let (seen, heard) = (form.seen, life.heard());
+    if offered.len() > seen {
       life.hears();
+    } else if !offered.is_empty() {
+      life.marks.set(Mark::OfferedAgain);
     }
 
     // What lies behind the longest message is not looked at: the peer has broken a rule, wherever the
@@ -386,6 +400,14 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
 
     let mut is_held = false;
     while life.is_reading() {
+      if !form.reader.is_inside() && !rest.is_empty() {
+        // Only the first octet that has not been offered before can end a silence of the peer. Every
+        // other one came together with the one in front of it.
+        let in_front = had.saturating_sub(rest.len());
+        let heard = (in_front == seen).then_some(heard);
+        form.reader.begins(life.ends_silence(heard));
+      }
+
       match form.reader.head(&mut rest, &mut life.marks) {
         Ok(Some(header)) => match life.judge(&header) {
           Ok(Judgement::Read) => form.reader.begin(header, Keep::All),
@@ -408,8 +430,8 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
       }
 
       match form.reader.body(&mut rest, &mut life.own, &mut life.marks) {
-        Ok(Some((header, body))) => {
-          if let Err(code) = life.has_come(&header, body) {
+        Ok(Some(frame)) => {
+          if let Err(code) = life.has_come(frame) {
             life.breaks(code);
           }
         }
@@ -422,6 +444,7 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
     }
 
     let taken = had.saturating_sub(rest.len());
+    form.seen = seen.max(offered.len()).saturating_sub(taken);
     if form.kind == PipeKind::Messages {
       form.message = form.message.saturating_add(taken);
     }
@@ -446,7 +469,13 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
       self.write(out);
     }
     self.settle();
-    self.life.left(self.form.writer.is_writing())
+
+    let left = self.life.left(self.form.writer.is_writing());
+    if left == Left::End(Ending::Abort) {
+      // That was the last chance to write.
+      self.life.over();
+    }
+    left
   }
 
   fn write(&mut self, out: &mut Out<'_>) {

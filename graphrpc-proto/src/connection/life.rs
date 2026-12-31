@@ -20,7 +20,7 @@ use super::{
   few::Few,
   marks::{Mark, Marks},
   owed::{Patience, Place, Pongs, Refusal, Refusals, Why},
-  reader::{Body, Keep},
+  reader::{Body, Come, Keep},
   silence::Silence,
   writer::Frame,
 };
@@ -102,6 +102,16 @@ pub(super) enum Judgement {
   NotYet,
 }
 
+/// How much of an `OPEN` with a right number is there.
+enum Opening<'a> {
+  /// Its head.
+  Head,
+  /// Its head, and no memory to gather the rest.
+  Alone,
+  /// All of it.
+  Whole(&'a [u8]),
+}
+
 /// What a connection is beside its carrier.
 pub(super) struct Life<P: Parts> {
   side: Side,
@@ -123,8 +133,6 @@ pub(super) struct Life<P: Parts> {
   /// Until when this side may go on leaving.
   leave_by: Option<P::Instant>,
   patience: Patience,
-  /// Before the octets that came last, nothing had come or nothing had gone for long.
-  was_long: bool,
 
   mine: Mine,
   farewell: Option<Farewell>,
@@ -177,7 +185,6 @@ impl<P: Parts> Life<P> {
       expires: None,
       leave_by: None,
       patience: Patience::new(),
-      was_long: false,
       mine: Mine::Gone,
       farewell: None,
       my_code: None,
@@ -297,13 +304,16 @@ impl<P: Parts> Life<P> {
     matches!(self.stage, Stage::Open | Stage::Leaving)
   }
 
-  /// The connection ends with this code. Nothing more is read, and what may still have to go is the
-  /// `AWAY` that says it.
+  /// The connection ends with this code, if it has not ended already.
   pub(super) fn ends(&mut self, code: Code, words: &AwayWords<'_>) {
-    if !self.is_reading() {
-      return;
+    if self.is_reading() {
+      self.ends_with(code, words);
     }
+  }
 
+  /// Nothing more is read, and what may still have to go is the `AWAY` with this code. It takes the
+  /// place of one that has not begun.
+  fn ends_with(&mut self, code: Code, words: &AwayWords<'_>) {
     self.my_code = Some(code);
     self.stop();
     if self.is_over() {
@@ -398,9 +408,14 @@ impl<P: Parts> Life<P> {
     self.events.closed = Some(code);
   }
 
-  /// The peer is dead, or the carrier. An `AWAY` is tried, and nobody waits for it.
+  /// The peer is dead, or the carrier. An `AWAY` is tried once, and nobody waits for it.
+  ///
+  /// One that was to end the connection and of which no octet has gone gives way to this one. One that
+  /// has begun keeps its code, since the peer may still read it.
   fn cut(&mut self) {
-    self.breaks(Code::SILENT);
+    if self.is_reading() || self.farewell.is_some() {
+      self.ends_with(Code::SILENT, &AwayWords::default());
+    }
     self.is_cut = true;
     self.close();
   }
@@ -499,13 +514,25 @@ impl<P: Parts> Life<P> {
 
   // ---- what comes
 
-  /// Octets of the peer are there.
+  /// When the last octet of the peer came.
+  pub(super) const fn heard(&self) -> P::Instant {
+    self.silence.heard()
+  }
+
+  /// Octets of the peer are there that had not been there before.
   pub(super) fn hears(&mut self) {
-    self.was_long = self.silence.is_long(self.now);
     self.silence.hears(self.now);
   }
 
-  /// Judges a frame by its head, before an octet of its body is read.
+  /// Whether a frame that begins now ends a long silence, so that a `PING` has a use: nothing had come
+  /// or nothing had gone for long, and no `PONG` waits. `heard`: when the octet in front of it came, if
+  /// it did not come together with it.
+  pub(super) fn ends_silence(&self, heard: Option<P::Instant>) -> bool {
+    self.pongs.is_empty() && self.silence.is_long(self.now, heard.unwrap_or(self.now))
+  }
+
+  /// Judges a frame by its head, before an octet of its body is read. The reader has looked at the
+  /// length.
   ///
   /// # Errors
   ///
@@ -530,10 +557,6 @@ impl<P: Parts> Life<P> {
     }
 
     let is_from_server = self.side == Side::Client;
-    if length as usize > longest(kind) {
-      return Err(Code::PROTOCOL);
-    }
-
     match kind {
       Kind::Unknown(_) => {
         self.marks.set(Mark::PassedOver);
@@ -561,7 +584,6 @@ impl<P: Parts> Life<P> {
         Ok(Judgement::Read)
       }
 
-      Kind::ItemPiece | Kind::EventPiece if length == 0 => Err(Code::PROTOCOL),
       Kind::Fail | Kind::EventPiece | Kind::Event | Kind::Topic if !is_from_server => {
         Err(Code::PROTOCOL)
       }
@@ -583,30 +605,74 @@ impl<P: Parts> Life<P> {
     }
   }
 
-  /// Every `OPEN` is refused, so a place for its refusal has to be there before it is read.
   fn judge_open(&mut self, call: Number) -> Result<Judgement, Code> {
     if self.calls.check(call) != Ok(NumberOrder::AboveHighest) {
       return Err(Code::PROTOCOL);
     }
 
-    // The number in the `AWAY` of this side has told the caller already.
-    let judgement = if self.stage == Stage::Leaving {
-      self.marks.set(Mark::OpenDropped);
-      Judgement::Pass
-    } else {
-      match self.refusals.place(&mut self.own, &mut self.marks) {
-        Place::Free => Judgement::Read,
-        Place::Full => return Ok(Judgement::NotYet),
-        Place::Never => return Err(Code::BUSY),
+    let judgement = self.becomes(call, Opening::Head)?;
+    if judgement != Judgement::NotYet {
+      // What follows for this call is dropped from here on, whatever becomes of it.
+      self.calls.accept(call).map_err(|_| Code::PROTOCOL)?;
+      if self.stage == Stage::Greeting {
+        self.marks.set(Mark::EarlyOpen);
       }
-    };
-
-    // What follows for this call is dropped from here on, whatever becomes of it.
-    self.calls.accept(call).map_err(|_| Code::PROTOCOL)?;
-    if self.stage == Stage::Greeting {
-      self.marks.set(Mark::EarlyOpen);
     }
     Ok(judgement)
+  }
+
+  /// Decides what becomes of an `OPEN`, however much of it is there. Every path of one comes through
+  /// here, and no other place answers one.
+  ///
+  /// This machine has no place for a call. So every one is refused, but what cannot be read or may not
+  /// be said ends the connection.
+  fn becomes(&mut self, call: Number, opening: Opening<'_>) -> Result<Judgement, Code> {
+    // Behind the `AWAY` of this side it is dropped without a word, also one that began before: the
+    // number in that has told the caller.
+    if self.stage == Stage::Leaving {
+      self.marks.set(Mark::OpenDropped);
+      return Ok(Judgement::Pass);
+    }
+
+    let why = match opening {
+      // A place for its refusal has to be there before it is read.
+      Opening::Head => {
+        return match self.refusals.place(&mut self.own, &mut self.marks) {
+          Place::Free => Ok(Judgement::Read),
+          Place::Full => Ok(Judgement::NotYet),
+          Place::Never => Err(Code::BUSY),
+        };
+      }
+      Opening::Alone => {
+        self.marks.set(Mark::OpenRefused);
+        Why::Busy(self.busy_after)
+      }
+      Opening::Whole(body) => self.why(body)?,
+    };
+    self.refusals.push(Refusal { call, why });
+    Ok(Judgement::Pass)
+  }
+
+  /// Why a call with this head is refused.
+  ///
+  /// # Errors
+  ///
+  /// It cannot be read, or may not be said.
+  fn why(&self, head: &[u8]) -> Result<Why, Code> {
+    let why = match Head::read(head) {
+      Ok(head) if head.bare || head.number.is_some() => return Err(Code::PROTOCOL),
+      Ok(head) => match head.what {
+        What::Blob(_) => return Err(Code::PROTOCOL),
+        What::Method(method) if method.root() == Root::Push => return Err(Code::PROTOCOL),
+        What::Chain(_) => Why::UnknownWord(STEP),
+        What::Method(_) if head.one_way => Why::UnknownWord(ONE_WAY),
+        What::Method(_) => Why::Busy(self.busy_after),
+      },
+      Err(RecordError::UnknownWord { step: Some(_), .. }) => Why::UnknownWord(STEP),
+      Err(RecordError::UnknownWord { word, .. }) => Why::UnknownWord(word),
+      Err(RecordError::Protocol | RecordError::Version(_)) => return Err(Code::PROTOCOL),
+    };
+    Ok(why)
   }
 
   /// A frame for a call whose number has been there is dropped, since no call is open. One for a call
@@ -626,8 +692,7 @@ impl<P: Parts> Life<P> {
   pub(super) fn cannot_gather(&mut self, header: &Header) -> Result<Keep, Code> {
     match header.kind() {
       Kind::Open => {
-        self.marks.set(Mark::OpenRefused);
-        self.refuse_call(number_of(header), Why::Busy(self.busy_after));
+        self.becomes(number_of(header), Opening::Alone)?;
         Ok(Keep::Nothing)
       }
       Kind::Away => {
@@ -646,16 +711,18 @@ impl<P: Parts> Life<P> {
   /// # Errors
   ///
   /// The code with which the connection ends.
-  pub(super) fn has_come(&mut self, header: &Header, body: Body<'_>) -> Result<(), Code> {
-    if let Body::Gone = body {
-      return Ok(());
-    }
-
+  pub(super) fn has_come(&mut self, frame: Come<'_>) -> Result<(), Code> {
+    let Come {
+      header,
+      ends_silence,
+      body,
+    } = frame;
     match header.kind() {
+      _ if matches!(body, Body::Gone) => Ok(()),
       Kind::Hello => self.hello_has_come(body),
       Kind::Away => self.away_has_come(body),
       kind => {
-        let read = self.read(kind, number_of(header), body.as_slice());
+        let read = self.read(kind, number_of(&header), ends_silence, body.as_slice());
         body.release(&mut self.own);
         read
       }
@@ -763,13 +830,19 @@ impl<P: Parts> Life<P> {
     number.is_connection() || number.opener() == Some(self.side) && number <= highest
   }
 
-  fn read(&mut self, kind: Kind, number: Number, body: &[u8]) -> Result<(), Code> {
+  fn read(
+    &mut self,
+    kind: Kind,
+    number: Number,
+    ends_silence: bool,
+    body: &[u8],
+  ) -> Result<(), Code> {
     const BROKEN: Code = Code::PROTOCOL;
     match kind {
-      Kind::Open => self.open_has_come(number, body),
+      Kind::Open => self.becomes(number, Opening::Whole(body)).map(|_| ()),
       Kind::Ping => {
         let ping = Ping::read(body).map_err(|_| BROKEN)?;
-        if !self.was_long || !self.pongs.is_empty() {
+        if !ends_silence {
           self.useless()?;
         }
         self.pongs.push(ping.payload());
@@ -801,37 +874,6 @@ impl<P: Parts> Life<P> {
       },
       _ => Ok(()),
     }
-  }
-
-  /// This machine has no place for a call. So every one is refused, but what cannot be read or may
-  /// not be said ends the connection.
-  fn open_has_come(&mut self, call: Number, body: &[u8]) -> Result<(), Code> {
-    // It began before this side said `AWAY`.
-    if self.stage == Stage::Leaving {
-      self.marks.set(Mark::OpenDropped);
-      return Ok(());
-    }
-
-    let why = match Head::read(body) {
-      Ok(head) if head.bare || head.number.is_some() => return Err(Code::PROTOCOL),
-      Ok(head) => match head.what {
-        What::Blob(_) => return Err(Code::PROTOCOL),
-        What::Method(method) if method.root() == Root::Push => return Err(Code::PROTOCOL),
-        What::Chain(_) => Why::UnknownWord(STEP),
-        What::Method(_) if head.one_way => Why::UnknownWord(ONE_WAY),
-        What::Method(_) => Why::Busy(self.busy_after),
-      },
-      Err(RecordError::UnknownWord { step: Some(_), .. }) => Why::UnknownWord(STEP),
-      Err(RecordError::UnknownWord { word, .. }) => Why::UnknownWord(word),
-      Err(RecordError::Protocol | RecordError::Version(_)) => return Err(Code::PROTOCOL),
-    };
-    self.refuse_call(call, why);
-    Ok(())
-  }
-
-  /// The way of every refusal: `judge_open` has made a place for it.
-  fn refuse_call(&mut self, call: Number, why: Why) {
-    self.refusals.push(Refusal { call, why });
   }
 
   /// A frame without a use has come.
@@ -1173,7 +1215,6 @@ impl<P: Parts> Life<P> {
     digest.moment(self.began, self.leave_by);
     digest.number(u64::from(self.patience.left()));
     digest.number(self.patience.seconds());
-    digest.flag(self.was_long);
 
     let (mine, place) = match &self.mine {
       Mine::Place(_) => (0, None),
@@ -1204,6 +1245,7 @@ impl<P: Parts> Life<P> {
     }
     // Not what was asked for them: how large a row is depends on the machine.
     digest.size(self.refusals.room());
+    digest.flag(self.refusals.is_refused());
     digest.size(self.refusals.len());
     for refusal in self.refusals.iter() {
       let (why, more) = match refusal.why {
@@ -1225,16 +1267,4 @@ impl<P: Parts> Life<P> {
 
 fn number_of(header: &Header) -> Number {
   Number::from_raw(header.number().unwrap_or(RawNumber::ZERO))
-}
-
-/// The longest body that a frame of this kind can have.
-const fn longest(kind: Kind) -> usize {
-  match kind {
-    Kind::Ping => Ping::LEN,
-    Kind::Pong => Pong::LEN,
-    Kind::Stop => Stop::MAX_LEN,
-    Kind::Room => Room::MAX_LEN,
-    Kind::Topic => TopicBody::MAX_LEN,
-    _ => MAX_BODY as usize,
-  }
 }

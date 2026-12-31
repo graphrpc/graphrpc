@@ -19,6 +19,7 @@ marks! {
   BodyCut: "a small body came in pieces",
   BodyGathered: "a body was gathered in a buffer",
   PassedOver: "a frame of an unknown kind was passed over",
+  OfferedAgain: "octets that had to wait were offered again, with nothing new behind them",
   PingHeld: "a PING had to wait behind sixteen PONGs",
   EarlyOpen: "an OPEN came before the server had said yes",
   OpenDropped: "an OPEN came behind an AWAY of ours",

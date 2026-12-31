@@ -60,8 +60,11 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
   pub fn digest(&self) -> u64 {
     let mut digest = Digest::new();
     digest.flag(self.form.kind == PipeKind::Messages);
-    digest.size(self.form.message);
-    self.form.reader.digest(&mut digest);
+    if self.life.is_reading() {
+      digest.size(self.form.message);
+      digest.size(self.form.seen);
+      self.form.reader.digest(&mut digest);
+    }
     self.form.writer.digest(&mut digest);
     self.life.digest(&mut digest);
     digest.0
