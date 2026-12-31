@@ -1,12 +1,9 @@
 name: CI
 
-# Every job here runs on `ubuntu-latest`. Triggers and cross targets are narrowed while the
-# repository is private (to save private runner minutes) and can be widened once it is public.
-
 on:
   push:
     branches:
-      - next
+      - main
     paths-ignore:
       - 'COPYRIGHT'
       - 'LICENSE-*'
@@ -17,10 +14,11 @@ on:
       - 'LICENSE-*'
       - '**.txt'
   workflow_dispatch:
+  schedule: [cron: "0 1 */7 * *"]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/next' && github.sha || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -245,20 +243,46 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
         run: cargo +nightly doc --all-features --no-deps
 
-  # Narrowed while this repository is private: one 32-bit target, one target without 64-bit
-  # atomics, and one bare-metal target, all built from Linux. Widen again once public.
   cross:
     name: cross (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
+          - target: aarch64-unknown-linux-gnu
+            flags: --all-features
+          - target: aarch64-linux-android
+            flags: --all-features
+          - target: aarch64-unknown-linux-musl
+            flags: --all-features
+          - target: i686-linux-android
+            flags: --all-features
+          - target: x86_64-linux-android
+            flags: --all-features
+          - target: i686-pc-windows-gnu
+            flags: --all-features
+          - target: x86_64-pc-windows-gnu
+            flags: --all-features
           - target: i686-unknown-linux-gnu
             flags: --all-features
           - target: powerpc-unknown-linux-gnu
             flags: --all-features
+          - target: powerpc64-unknown-linux-gnu
+            flags: --all-features
+          - target: riscv64gc-unknown-linux-gnu
+            flags: --all-features
           - target: riscv32imac-unknown-none-elf
             flags: --no-default-features --features alloc
+          - target: wasm32-unknown-unknown
+            flags: --all-features
+          - target: wasm32-unknown-emscripten
+            flags: --all-features
+          - target: wasm32-wasip1
+            flags: --all-features
+          - target: wasm32-wasip1-threads
+            flags: --all-features
+          - target: wasm32-wasip2
+            flags: --all-features
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
