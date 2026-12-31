@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "graphrpc-proto",
+  "benches/baseline",
 ]
 default-members = [
   "graphrpc-proto",
@@ -21,6 +22,16 @@ repository = "https://github.com/graphrpc/graphrpc"
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[profile.release]
+opt-level = 3
+debug = false
+codegen-units = 1
+lto = "thin"
+incremental = false
+debug-assertions = false
+overflow-checks = false
+rpath = false
 
 [profile.bench]
 opt-level = 3
