@@ -339,7 +339,7 @@ impl Machine for CollectingClient {
   }
 
   fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
-    if self.ended_reason.is_some() || self.sent >= self.to_send.len() {
+    if self.sent >= self.to_send.len() {
       return Left::closed(0);
     }
     let n = room.write(&self.to_send[self.sent..]);
@@ -3648,11 +3648,13 @@ fn stream_shutdown_never_drops_pending_reset_pair() {
       if !self.queue_in_end || self.end_ready {
         return Ended::done();
       }
-      self.action = Some(StreamAction::Reset(StreamSignal::new(
-        StreamId::client_uni(0),
-        5,
-      )));
-      self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+      if self.timer.is_none() {
+        self.action = Some(StreamAction::Reset(StreamSignal::new(
+          StreamId::client_uni(0),
+          5,
+        )));
+        self.timer = Some(now.saturating_add(Duration::from_millis(1)));
+      }
       Ended::pending()
     }
   }
