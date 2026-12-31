@@ -1,5 +1,7 @@
 //! `HELLO` handshake record body and negotiated minimum limits.
 
+use core::fmt;
+
 use crate::frame::Side;
 
 use super::{
@@ -30,7 +32,9 @@ const HELLO_WORDS: &[Word] = &[
 ];
 
 /// Decoded or outgoing `HELLO` record body (wire version `1` plus records).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Its `Debug` output says whether there are credentials in [`Hello::who`], and never the credentials.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Hello<'a> {
   /// Connection flavor (at most one from the client; one or more from the server).
   pub flavors: List<'a>,
@@ -58,6 +62,42 @@ pub struct Hello<'a> {
   pub until: Option<u32>,
   /// Optional schema fingerprint octets (tag `64`; valid when `8..=32` octets).
   pub schema: Option<&'a [u8]>,
+}
+
+impl fmt::Debug for Hello<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // Every field is named here, so that a new one is not forgotten.
+    let Self {
+      flavors,
+      calls,
+      room,
+      room_of_all,
+      room_of_blob,
+      item,
+      request,
+      blobs,
+      topics,
+      can,
+      who,
+      until,
+      schema,
+    } = self;
+    f.debug_struct("Hello")
+      .field("flavors", flavors)
+      .field("calls", calls)
+      .field("room", room)
+      .field("room_of_all", room_of_all)
+      .field("room_of_blob", room_of_blob)
+      .field("item", item)
+      .field("request", request)
+      .field("blobs", blobs)
+      .field("topics", topics)
+      .field("can", can)
+      .field("who", &who.map(|_| ".."))
+      .field("until", until)
+      .field("schema", schema)
+      .finish()
+  }
 }
 
 /// What a side takes: its advertised limits, with wire minimums where a field was omitted.

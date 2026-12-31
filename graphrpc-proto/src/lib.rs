@@ -1,13 +1,18 @@
 //! Sans-I/O protocol state machine and wire framing for GraphRPC.
 //!
+//! `Connection` is the machine: octets go in, octets come out, and one moment says when it has to be
+//! woken. [`frame`] and [`record`] are the codecs below it.
+//!
 //! # Features
 //!
 //! - `std` (default): enables standard library support.
 //! - `alloc`: enables heap-allocated types without the standard library.
+//! - `simulation`: lets a simulator look into a `Connection` (`check`, `digest` and `marks`). What
+//!   stands behind it may change in any version.
 //!
 //! The `std` and `alloc` features are independent: neither implies the other, and all four
 //! combinations build cleanly. With neither feature enabled, the crate is `no_std` without
-//! allocation.
+//! allocation. `Connection` and its parts need one of the two, and a target with atomic pointers.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -23,6 +28,47 @@ extern crate std;
 
 pub mod frame;
 pub mod record;
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod connection;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod memory;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod options;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod parts;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod role;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod time;
+
+#[cfg(all(
+  feature = "simulation",
+  any(feature = "std", feature = "alloc"),
+  target_has_atomic = "ptr"
+))]
+#[cfg_attr(docsrs, doc(cfg(feature = "simulation")))]
+pub use connection::Broken;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use connection::{
+  Connection, End, Ended, Ending, Event, Input, Left, Out, Pipe, PipeKind, Then, Took,
+};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use memory::{Budget, Memory, NoMemory};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use options::{ClientOptions, Limits, ServerOptions};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use parts::{Parts, Plain};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use role::{Client, Form, Role, Server};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use time::Instant;
 
 #[cfg(test)]
 mod tests;
