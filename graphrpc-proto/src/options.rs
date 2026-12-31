@@ -17,8 +17,8 @@ use crate::{frame::Side, record::Hello};
 /// The limits of a connection.
 ///
 /// [`Limits::CLIENT`] and [`Limits::SERVER`] have the defaults. What `HELLO` says to the peer has a
-/// least value in the protocol: 65,536 octets, and 16 calls at a server. A smaller number is raised
-/// to it when the connection is made.
+/// least value in the protocol: 65,536 octets, and 16 calls at a server. So has `quiet`: one second.
+/// What is smaller is raised to it when the connection is made.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
   /// How many calls of the peer may be open at once. `HELLO` says it; for a server alone.
@@ -41,7 +41,7 @@ pub struct Limits {
   pub hello: Duration,
 
   /// After so long without an octet in, or without one out, the peer is asked for a sign of life
-  /// by a `PING`.
+  /// by a `PING`. At least [`Limits::LEAST_QUIET`].
   pub quiet: Duration,
 
   /// How long a peer that was asked may be silent. Then it is dead, and the connection ends with
@@ -54,6 +54,12 @@ pub struct Limits {
 }
 
 impl Limits {
+  /// The least value of `quiet`.
+  ///
+  /// A `PING` that ends no long silence is a frame without a use. Its receiver bears 1,024 of those,
+  /// and one more for each second. So a side that asks as often as it can is still never cut for it.
+  pub const LEAST_QUIET: Duration = Duration::from_secs(1);
+
   /// The defaults of a server.
   pub const SERVER: Self = Self {
     calls: 256,
@@ -75,7 +81,7 @@ impl Limits {
     ..Self::SERVER
   };
 
-  /// What a `HELLO` may not say less of is raised to the least.
+  /// What has a least value is raised to it.
   pub(crate) fn raised(self, side: Side) -> Self {
     let least = Hello::default().takes(side);
     Self {
@@ -84,6 +90,7 @@ impl Limits {
       room_of_all: self.room_of_all.max(least.room_of_all),
       item: self.item.max(least.item),
       request: self.request.max(least.request),
+      quiet: self.quiet.max(Self::LEAST_QUIET),
       ..self
     }
   }
