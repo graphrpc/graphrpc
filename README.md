@@ -2,6 +2,8 @@
 
 GraphRPC is a schema-driven RPC protocol over GraphQL and GraphQLx schemas.
 
+> **Status:** early development. What stands on the wire can still change, so use one version at both ends.
+
 ## Crates
 
 - `graphrpc-proto`: sans-I/O protocol state machine and wire framing (`no_std`, `#![forbid(unsafe_code)]`).
