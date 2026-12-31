@@ -451,7 +451,9 @@ impl<'a> Head<'a> {
       if blob.item != 0 {
         sink.number(9, blob.item as u64);
       }
-      sink.number(10, blob.place as u64);
+      if blob.place != 0 {
+        sink.number(10, blob.place as u64);
+      }
     }
     if let What::Chain(steps) = self.what {
       sink.list(11, steps);

@@ -184,6 +184,35 @@ fn rows_of_heads() {
     })
   );
 
+  // Explicit `place = 0` is still read, and writes back without the redundant zero word.
+  let blob0_explicit_raw = hex("4002 5000");
+  let blob0_explicit = Head::read(&blob0_explicit_raw).unwrap();
+  assert_eq!(blob0_explicit, blob0);
+  let mut blob0_out = [0u8; 8];
+  assert_eq!(blob0_explicit.write(&mut blob0_out), Ok(2));
+  assert_eq!(&blob0_out[..2], blob0_raw.as_slice());
+
+  // Exact MAX_BODY blob head without `place` (tag 8 + tag 64 of 16,378 zeros) reads and writes
+  // back within MAX_BODY (written length <= read length).
+  let mut max_blob_raw = hex("40 01 82 04 fa 7f");
+  max_blob_raw.resize(MAX_BODY as usize, 0);
+  assert_eq!(max_blob_raw.len(), MAX_BODY as usize);
+  let max_blob = Head::read(&max_blob_raw).unwrap();
+  assert_eq!(
+    max_blob.what,
+    What::Blob(BlobPlace {
+      of: Number::new(1).unwrap(),
+      item: 0,
+      place: 0,
+    })
+  );
+  assert!(max_blob.encoded_len() <= MAX_BODY as usize);
+  let mut max_blob_out = vec![0u8; MAX_BODY as usize];
+  let written = max_blob.write(&mut max_blob_out).unwrap();
+  assert!(written <= MAX_BODY as usize);
+  assert_eq!(written, max_blob_raw.len());
+  assert_eq!(max_blob_out[..written], max_blob_raw[..]);
+
   let blob31_raw = hex("4002 4803 5001");
   let blob31 = Head::read(&blob31_raw).unwrap();
   assert_eq!(
@@ -375,7 +404,7 @@ fn exchange_bodies() -> Vec<Exchange> {
     Exchange::Head(hex("08 0c")),
     Exchange::Head(hex("08 06")),
     Exchange::Head(hex("08 07")),
-    Exchange::Head(hex("40 02 50 00")),
+    Exchange::Head(hex("40 02")),
     Exchange::Head(hex("08 05 10 de e8 01")),
     Exchange::Head(hex("08 04 10 b0 ea 01 18 01")),
     Exchange::Head(hex("08 09 28 01")),
@@ -578,7 +607,7 @@ fn bodies_of_the_exchanges() {
   assert_head_exchange(&hex("08 07"), Head::of(p1));
 
   assert_head_exchange(
-    &hex("40 02 50 00"),
+    &hex("40 02"),
     Head {
       what: What::Blob(BlobPlace {
         of: Number::new(2).unwrap(),
@@ -1226,6 +1255,7 @@ fn record_read_round_trip_property_over_seeded_inputs() {
       if let Ok(hello) = Hello::read(&data, side) {
         let mut out = vec![0u8; hello.encoded_len()];
         let n = hello.write(side, &mut out).unwrap();
+        assert!(n <= data.len());
         assert_eq!(Hello::read(&out[..n], side), Ok(hello));
         if n == data.len() {
           assert_eq!(&out[..n], data.as_slice());
@@ -1236,8 +1266,9 @@ fn record_read_round_trip_property_over_seeded_inputs() {
     if let Ok(head) = Head::read(&data) {
       let mut out = vec![0u8; head.encoded_len()];
       let n = head.write(&mut out).unwrap();
+      assert!(n <= data.len());
       assert_eq!(Head::read(&out[..n]), Ok(head));
-      if !matches!(head.what, What::Blob(_)) && n == data.len() {
+      if n == data.len() {
         assert_eq!(&out[..n], data.as_slice());
       }
     }
@@ -1245,6 +1276,7 @@ fn record_read_round_trip_property_over_seeded_inputs() {
     if let Ok(step) = Step::read(&data) {
       let mut out = vec![0u8; step.encoded_len()];
       let n = step.write(&mut out).unwrap();
+      assert!(n <= data.len());
       assert_eq!(Step::read(&out[..n]), Ok(step));
       if n == data.len() {
         assert_eq!(&out[..n], data.as_slice());
@@ -1254,6 +1286,7 @@ fn record_read_round_trip_property_over_seeded_inputs() {
     if let Ok(hole) = Hole::read(&data) {
       let mut out = vec![0u8; hole.encoded_len()];
       let n = hole.write(&mut out).unwrap();
+      assert!(n <= data.len());
       assert_eq!(Hole::read(&out[..n]), Ok(hole));
       if n == data.len() {
         assert_eq!(&out[..n], data.as_slice());
@@ -1263,6 +1296,7 @@ fn record_read_round_trip_property_over_seeded_inputs() {
     if let Ok(fail) = Failure::read(&data) {
       let mut out = vec![0u8; fail.encoded_len()];
       let n = fail.write(&mut out).unwrap();
+      assert!(n <= data.len());
       assert_eq!(Failure::read(&out[..n]), Ok(fail));
       if n == data.len() {
         assert_eq!(&out[..n], data.as_slice());
@@ -1272,6 +1306,7 @@ fn record_read_round_trip_property_over_seeded_inputs() {
     let away = AwayWords::read(&data);
     let mut out = vec![0u8; away.encoded_len()];
     let n = away.write(&mut out).unwrap();
+    assert!(n <= data.len());
     assert_eq!(AwayWords::read(&out[..n]), away);
     if n == data.len() {
       assert_eq!(&out[..n], data.as_slice());
