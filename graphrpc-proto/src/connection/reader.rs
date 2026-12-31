@@ -57,8 +57,8 @@ pub(super) struct Reader {
   few: Few<FRONT>,
   /// Those of a longer body.
   long: Buffer,
-  /// The frame that is coming has ended a long silence. That is judged at its first octet and stands
-  /// from there on, wherever the frame is cut and however long it has to wait.
+  /// The frame that is coming has ended a long silence. That is judged when its first octet is read,
+  /// and stands from there on, wherever the frame is cut and however long it has to wait.
   ends_silence: bool,
 }
 

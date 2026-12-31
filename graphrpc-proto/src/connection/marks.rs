@@ -22,7 +22,7 @@ marks! {
   OfferedAgain: "octets that had to wait were offered again, with nothing new behind them",
   PingHeld: "a PING had to wait behind sixteen PONGs",
   EarlyOpen: "an OPEN came before the server had said yes",
-  OpenDropped: "an OPEN came behind an AWAY of ours",
+  OpenDropped: "an OPEN was dropped behind an AWAY of ours",
   RefusalsGrew: "the row of refusals grew beyond its first step",
   RefusalsMost: "an OPEN had to wait behind 1,024 refusals",
   RefusalsFull: "an OPEN had to wait, since the row of refusals was refused more memory",

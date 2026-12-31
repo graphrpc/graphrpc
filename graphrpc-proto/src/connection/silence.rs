@@ -145,7 +145,8 @@ impl<I: Instant> Silence<I> {
     heard
   }
 
-  /// A `PONG` has come with these octets: whether it is the first one for a `PING` of this side.
+  /// A `PONG` with these octets is read: whether it is the first one for a `PING` of this side that has
+  /// begun by now.
   ///
   /// They come in the order of the `PING`s, and not always before the next one has gone: a way back
   /// may take longer than the silence that calls for a `PING`.

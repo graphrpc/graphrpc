@@ -313,18 +313,27 @@ impl<P: Parts> Life<P> {
 
   /// Nothing more is read, and what may still have to go is the `AWAY` with this code. It takes the
   /// place of one that has not begun.
+  ///
+  /// `SILENT` has one end, whoever says it: the peer is given up.
   fn ends_with(&mut self, code: Code, words: &AwayWords<'_>) {
     self.my_code = Some(code);
     self.stop();
-    if self.is_over() {
-      return;
+    if !self.is_over() {
+      let farewell = self.farewell(code, words);
+      if let Some(before) = self.farewell.replace(farewell) {
+        self.own.release(before.words);
+        self.marks.set(Mark::AwayReplaced);
+      }
     }
+    if code == Code::SILENT {
+      self.give_up();
+    }
+  }
 
-    let farewell = self.farewell(code, words);
-    if let Some(before) = self.farewell.replace(farewell) {
-      self.own.release(before.words);
-      self.marks.set(Mark::AwayReplaced);
-    }
+  /// What still has to go is tried once, and nobody waits for it.
+  fn give_up(&mut self) {
+    self.is_cut = true;
+    self.close();
   }
 
   /// Nothing is read any more, and a `HELLO` that has not begun never goes. An `AWAY` in its place is
@@ -408,16 +417,17 @@ impl<P: Parts> Life<P> {
     self.events.closed = Some(code);
   }
 
-  /// The peer is dead, or the carrier. An `AWAY` is tried once, and nobody waits for it.
+  /// The peer is dead, or the carrier.
   ///
-  /// One that was to end the connection and of which no octet has gone gives way to this one. One that
-  /// has begun keeps its code, since the peer may still read it.
+  /// An `AWAY` that was to end the connection gives way to `SILENT` as long as it has not begun. It has
+  /// begun with the first octet that goes out in it, the four in front of the first frame among them.
+  /// From there on it keeps its code, since the peer may still read it.
   fn cut(&mut self) {
     if self.is_reading() || self.farewell.is_some() {
       self.ends_with(Code::SILENT, &AwayWords::default());
+    } else {
+      self.give_up();
     }
-    self.is_cut = true;
-    self.close();
   }
 
   // ---- what the program says
@@ -524,9 +534,12 @@ impl<P: Parts> Life<P> {
     self.silence.hears(self.now);
   }
 
-  /// Whether a frame that begins now ends a long silence, so that a `PING` has a use: nothing had come
-  /// or nothing had gone for long, and no `PONG` waits. `heard`: when the octet in front of it came, if
-  /// it did not come together with it.
+  /// Whether a frame whose first octet is read now ends a long silence, so that a `PING` has a use:
+  /// nothing had come or nothing had gone for long, and no `PONG` waits. `heard`: when the octet in
+  /// front of it came, or nothing where that is read at this moment too.
+  ///
+  /// So what has lain unread behind a frame that had to wait is judged by what holds now, and not by
+  /// what held when it was offered first.
   pub(super) fn ends_silence(&self, heard: Option<P::Instant>) -> bool {
     self.pongs.is_empty() && self.silence.is_long(self.now, heard.unwrap_or(self.now))
   }
@@ -627,8 +640,9 @@ impl<P: Parts> Life<P> {
   /// This machine has no place for a call. So every one is refused, but what cannot be read or may not
   /// be said ends the connection.
   fn becomes(&mut self, call: Number, opening: Opening<'_>) -> Result<Judgement, Code> {
-    // Behind the `AWAY` of this side it is dropped without a word, also one that began before: the
-    // number in that has told the caller.
+    // Behind the `AWAY` of this side nothing is decided any more. An `OPEN` is dropped without a word,
+    // also one that began before: the number in that has told the caller. What was decided before
+    // still goes: such a refusal says only what is true, that the call has not begun.
     if self.stage == Stage::Leaving {
       self.marks.set(Mark::OpenDropped);
       return Ok(Judgement::Pass);
@@ -1191,6 +1205,10 @@ impl<P: Parts> Life<P> {
       (
         !self.is_cut || self.events.is_closed,
         "nobody waits for a connection that is cut",
+      ),
+      (
+        self.my_code != Some(Code::SILENT) || self.is_cut,
+        "whoever has said `SILENT` has given the peer up",
       ),
     ];
     match rules.into_iter().find(|(holds, _)| !holds) {

@@ -90,6 +90,8 @@ struct Peer<R: Role> {
   /// Until then nothing is read.
   deaf_until: Duration,
   events: Vec<Event>,
+  /// How the carrier was told to end, if it was.
+  how: Option<Ending>,
   /// The state behind each step, if anybody wants to know.
   digests: Option<Vec<u64>>,
   marks: u128,
@@ -109,6 +111,7 @@ impl<R: Role> Peer<R> {
       full_until: Duration::ZERO,
       deaf_until: Duration::ZERO,
       events: vec![],
+      how: None,
       digests: is_watched.then(Vec::new),
       marks: 0,
     })
@@ -282,6 +285,7 @@ impl<R: Role> Peer<R> {
       }
       match left {
         Left::End(how) => {
+          self.how = Some(how);
           // It says so as often as it is asked.
           assert_eq!(self.tried.conn.output(now, &mut Out::new(&mut [])), left);
           assert_eq!(self.tried.conn.due(), None);
@@ -521,10 +525,10 @@ fn run(seed: u64, is_watched: bool) -> Run {
       (false, false) => 1_500,
     };
     if rng.one_in(seldom) {
-      let code = if rng.one_in(3) {
-        Code::INTERNAL
-      } else {
-        Code::DONE
+      let code = match rng.below(12) {
+        0 => Code::SILENT,
+        1..5 => Code::INTERNAL,
+        _ => Code::DONE,
       };
       let until = now + rng.millis(3_000);
       let words = words_of(&mut rng);
@@ -608,7 +612,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
 
   let _ = client.poll();
   let _ = server.poll();
-  for events in [&client.events, &server.events] {
+  for (events, how) in [(&client.events, client.how), (&server.events, server.how)] {
     let closed = events
       .iter()
       .filter(|event| matches!(event, Event::Closed(_)));
@@ -616,6 +620,11 @@ fn run(seed: u64, is_watched: bool) -> Run {
     assert!(matches!(events.last(), Some(Event::Closed(_))));
     let hellos = events.iter().filter(|event| **event == Event::Hello);
     assert!(hellos.count() <= 1);
+    // `SILENT` has one end, whoever has said it here.
+    let is_theirs = events.contains(&Event::Away(Code::SILENT));
+    if events.contains(&Event::Closed(Code::SILENT)) && !is_theirs {
+      assert!(matches!(how, None | Some(Ending::Abort)), "{how:?}");
+    }
     // Two machines never find that a rule is broken which nobody has broken, and are never cut for
     // the signs of life that they ask for.
     if !caller.has_broken_a_rule {

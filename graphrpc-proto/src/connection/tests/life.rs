@@ -652,9 +652,10 @@ fn a_carrier_that_takes_nothing() {
   assert_eq!(server.output(at(30), 1).0, hex(PONG)[..1]);
   assert_eq!(server.conn.due(), Some(at(60)));
 
-  // An `AWAY` that ends the connection does not hold it either. As long as no octet of it has gone it
-  // gives way: nobody was told why, and what ends the connection is the carrier. One that has begun
-  // keeps its code.
+  // An `AWAY` that ends the connection does not hold it either. As long as it has not begun it gives
+  // way: nobody was told why, and what ends the connection is the carrier. It has begun with the first
+  // octet that goes out in it, the four in front of the first frame among them, and keeps its code
+  // from there on.
   let end = Left::End(Ending::Abort);
   let broken: fn(&mut Tried<Server>) = |server| {
     let _ = server.offer(at(1), &[0x12]);
@@ -684,13 +685,16 @@ fn a_carrier_that_takes_nothing() {
     let said = [hex(front), away(Code::SILENT)].concat();
     assert_eq!(server.output(at(31), 64), (said, end));
 
-    let mut server = make();
-    ends(&mut server);
-    assert_eq!(server.output(at(1), 1).1, Left::More);
-    server.run(at(31));
-    assert_eq!(server.events(), [Event::Closed(code)]);
-    let said = [hex(front), away(code)].concat();
-    assert_eq!(server.output(at(31), 64), (said[1..].to_vec(), end));
+    for gone in [1, 4] {
+      let mut server = make();
+      ends(&mut server);
+      let said = [hex(front), away(code)].concat();
+      let (front, behind) = said.split_at(gone);
+      assert_eq!(server.output(at(1), gone), (front.to_vec(), Left::More));
+      server.run(at(31));
+      assert_eq!(server.events(), [Event::Closed(code)]);
+      assert_eq!(server.output(at(31), 64), (behind.to_vec(), end));
+    }
   }
 
   // Whoever leaves in order has not ended yet. So it is the carrier that ends it, also behind an
@@ -716,6 +720,84 @@ fn a_carrier_that_takes_nothing() {
       assert_eq!(server.output(at(31), 64), (vec![], end));
     }
   }
+}
+
+#[test]
+fn silent_has_one_end() {
+  // Whoever says it: the machine, when the peer or the carrier is dead, or the program, behind the
+  // handshake, while it leaves, or in place of the `HELLO`.
+  type Way = (&'static str, &'static str, fn() -> Tried<Server>);
+  let ways: [Way; 5] = [
+    ("a dead peer", "", || {
+      let mut server = open_server();
+      server.run(at(25));
+      assert_eq!(server.says(at(25)), hex(PING));
+      server.run(at(35));
+      server
+    }),
+    ("a dead carrier", "", || {
+      let mut server = open_server();
+      server.conn.away(at(5), at(60), Code::DONE, &words());
+      assert_eq!(server.output(at(5), 0).1, Left::More);
+      server.run(at(35));
+      server
+    }),
+    ("`away`", "", || {
+      let mut server = open_server();
+      server.hears(at(35), &all(&[PING, OPEN_2]));
+      server.conn.away(at(35), at(60), Code::SILENT, &words());
+      server
+    }),
+    ("`away` behind an `away`", "", || {
+      let mut server = open_server();
+      server.conn.away(at(35), at(60), Code::DONE, &words());
+      server.conn.away(at(35), at(60), Code::SILENT, &words());
+      server
+    }),
+    ("`refuse`", "00677270", || {
+      let mut server = new_server();
+      server.hears(at(0), &hex(CLIENT_FIRST));
+      assert_eq!(server.events(), [Event::Hello]);
+      server.conn.refuse(at(35), Code::SILENT, &words());
+      server
+    }),
+  ];
+  let end = Left::End(Ending::Abort);
+  for (what, front, make) in ways {
+    for room in [0, 3, 64] {
+      let mut server = make();
+      server.conn.check().unwrap();
+      assert_eq!(server.events(), [Event::Closed(Code::SILENT)], "{what}");
+      assert_eq!(server.conn.due(), None, "{what}");
+      let mut said = [hex(front), away(Code::SILENT)].concat();
+      said.truncate(room);
+      assert_eq!(server.output(at(35), room), (said, end), "{what}");
+      assert_eq!(server.output(at(35), 64), (vec![], end), "{what}");
+      assert_eq!(server.offer(at(35), &hex(PING)).then, Then::Never);
+      assert_eq!(server.events(), [], "{what}");
+    }
+  }
+
+  // Its words go with it, as far as there is room. And a client that has said nothing goes without a
+  // word, but in the same way.
+  let mut server = open_server();
+  let text = Some(&b"bye"[..]);
+  let words = AwayWords { text, ..words() };
+  server.conn.away(at(1), at(1), Code::SILENT, &words);
+  assert_eq!(
+    server.output(at(1), 64),
+    (hex("110007 0024 5203627965"), end)
+  );
+
+  let mut client = new_client();
+  client.conn.away(at(0), at(0), Code::SILENT, &words);
+  assert_eq!(client.events(), [Event::Closed(Code::SILENT)]);
+  assert_eq!(client.output(at(0), 64), (vec![], end));
+
+  // The `SILENT` of the peer is an `AWAY` like any other: there is nothing to give up any more.
+  let mut client = open_client();
+  let _ = client.offer(at(1), &away(Code::SILENT));
+  has_ended(&mut client, at(1), Ending::Close, Code::SILENT);
 }
 
 #[test]
@@ -813,7 +895,8 @@ fn a_ping_in_pieces() {
     assert_eq!(left(&server), MOST_USELESS - 1, "cut at {cut}");
   }
 
-  // Nor when it came together with others and had to wait behind them for long.
+  // One that lies unread behind a frame that has to wait is judged when it is read: with the octets
+  // in front of it, and when something has just gone.
   let calls = MOST_REFUSALS as u64 + 1;
   let mut octets: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
   octets.extend(&ping);
@@ -861,6 +944,20 @@ fn each_ping_has_one_answer() {
     server.hears(at(3), &numbered(0x10, number));
   }
   assert_eq!(left(&server), MOST_USELESS);
+
+  // One that lies unread since before its `PING` went is judged when it is read, too. What is free
+  // stays bounded all the same: one for each `PING`.
+  let calls = MOST_REFUSALS as u64 + 1;
+  let mut octets: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
+  octets.extend([numbered(0x10, 1), numbered(0x10, 1)].concat());
+  let mut waiting = open_server();
+  let took = waiting.offer(at(0), &octets);
+  assert_eq!((octets.len() - took.octets, took.then), (28, Then::NotYet));
+  waiting.run(at(25));
+  assert_eq!(waiting.output(at(25), 11).0, numbered(0x0f, 1));
+  let _ = waiting.says(at(26));
+  waiting.hears(at(26), &octets[took.octets..]);
+  assert_eq!(left(&waiting), MOST_USELESS - 1);
 
   // No `PING` has two, and one that never went has none.
   for (count, number) in [3, 1, 4, 0, 200].into_iter().enumerate() {
@@ -1416,6 +1513,23 @@ fn leaving_in_order() {
     let expected = (away(Code::DONE), Left::End(Ending::Linger));
     assert_eq!(server.says_until(at(0)), expected);
   }
+
+  // One that was refused before still gets its refusal, though most of it comes behind the `AWAY`:
+  // here there was no memory for its body. It says only what is true, that the call has not begun.
+  let parts = Refusing::new(Budget::new(usize::MAX), Some(4));
+  let mut server =
+    Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts).unwrap();
+  server.hears(at(0), &hex(CLIENT_FIRST));
+  server.conn.accept(at(0), None);
+  let _ = server.says(at(0));
+  server.hears(at(0), &[&hex("020221")[..], &body[..1]].concat());
+  server.conn.away(at(0), at(60), Code::DONE, &words());
+  server.hears(at(0), &body[1..]);
+  let expected = [away(Code::DONE), busy(2)].concat();
+  assert_eq!(
+    server.says_until(at(0)),
+    (expected, Left::End(Ending::Linger))
+  );
 
   // A server that had said yes and could not write a single octet: the farewell alone goes, in place
   // of the `HELLO`. A client goes without a word.

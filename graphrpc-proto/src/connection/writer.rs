@@ -87,7 +87,8 @@ impl Writer {
     frame.len().saturating_add(preface)
   }
 
-  /// Begins a frame. `long` is what it has behind its small body.
+  /// Begins a frame. `long` is what it has behind its small body. The four octets in front of the
+  /// first one are its own: it has begun with the first of them.
   pub(super) fn begin(&mut self, next: Next, frame: Frame, long: Buffer) {
     let mut front = Few::new();
     if core::mem::take(&mut self.preface) {

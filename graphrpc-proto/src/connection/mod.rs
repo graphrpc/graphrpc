@@ -336,7 +336,8 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
   /// memory for, and the peer has sent more that asks for one.
   ///
   /// Octets that are offered again are no new sign of life. More behind them is one, so whoever still
-  /// reads meanwhile offers all that it has.
+  /// reads meanwhile offers all that it has. What lies unread behind a frame that has to wait is judged
+  /// when it is read, by what holds then.
   ///
   /// [`Input::End`] ends the connection. It is in order when one of the two sides had said that it
   /// would leave.
@@ -401,8 +402,8 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
     let mut is_held = false;
     while life.is_reading() {
       if !form.reader.is_inside() && !rest.is_empty() {
-        // Only the first octet that has not been offered before can end a silence of the peer. Every
-        // other one came together with the one in front of it.
+        // It is judged now that it is read. Only the first octet that had not been offered before can
+        // end a silence of the peer: every other one is read together with the one in front of it.
         let in_front = had.saturating_sub(rest.len());
         let heard = (in_front == seen).then_some(heard);
         form.reader.begins(life.ends_silence(heard));
@@ -569,13 +570,19 @@ impl<R: Role, F: Form, P: Parts> Connection<R, F, P> {
   /// This side takes nothing new.
   ///
   /// With [`Code::DONE`] what runs goes on to its end, or until `until`; then the connection ends.
-  /// Said again, the earlier time holds. With every other code all is cut at once.
+  /// Said again, the earlier time holds. What waits to be written goes behind the `AWAY`, also a
+  /// refusal that was decided before. A call of which nothing was decided is dropped without a word:
+  /// the number in the `AWAY` has told its caller.
+  ///
+  /// With every other code all is cut at once. [`Code::SILENT`] gives the peer up, as the machine does
+  /// by itself when the peer or the carrier is dead: [`Event::Closed`] is there at once, and the next
+  /// [`output`](Connection::output) says [`Ending::Abort`].
   ///
   /// Before both `HELLO`s are there, a server refuses the peer by this, as with
   /// [`refuse`](Connection::refuse); and a client that has not begun its own goes without a word.
   ///
-  /// The code always goes. The `words` are left out when there is no memory for them, or when they
-  /// do not fit into one body of 16,384 octets.
+  /// The `words` are left out when there is no memory for them, or when they do not fit into one body
+  /// of 16,384 octets.
   pub fn away(&mut self, now: P::Instant, until: P::Instant, code: Code, words: &AwayWords<'_>) {
     self.life.away(now, until, code, words);
   }

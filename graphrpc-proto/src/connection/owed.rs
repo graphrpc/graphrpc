@@ -196,6 +196,10 @@ impl Refusals {
 }
 
 /// How many frames without a use the peer may still send. Each whole second gives one back.
+///
+/// Two things have to hold. A peer that keeps the rules is never cut by it. And what is free is
+/// bounded: one `PING` for each silence, and one `PONG` for each `PING` of this side. Whether a frame is
+/// one of those is judged when it is read; one more or less in 1,024 breaks neither.
 pub(super) struct Patience {
   left: u32,
   /// So many seconds of the connection have been counted.
