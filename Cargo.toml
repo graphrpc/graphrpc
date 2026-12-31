@@ -1,9 +1,11 @@
 [workspace]
 members = [
   "graphrpc-proto",
+  "graphrpc-sim",
 ]
 default-members = [
   "graphrpc-proto",
+  "graphrpc-sim",
 ]
 exclude = [
   "fuzz",

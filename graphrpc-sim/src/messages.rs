@@ -1,0 +1,893 @@
+//! Ordered, lossless, message-bordered simulator (modeling WebSocket message boundaries via
+//! [`Input::Octets`], [`Input::Border`], and [`Input::End`]).
+
+use core::time::Duration;
+use std::collections::VecDeque;
+
+use crate::{
+  EndReason, EndStatus, EndTrace, Input, InputNeed, Instant, Left, Machine, MemoryGate,
+  MessageBreakTrace, MessageTrace, OutputNeed, ProgramAction, ProgramTrace, ReadPauseTrace, Rng,
+  Side, SimError, SimErrorKind, SimReport, TimeJumpTrace, Took, TraceEvent, TraceKind,
+  pipe::{draw_program_action, random_duration},
+};
+
+/// Configuration for [`MessageSim`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MessageConfig {
+  max_steps: usize,
+  max_message_len: usize,
+  min_delay: Duration,
+  max_delay: Duration,
+  slow_read_chance_pct: u32,
+  max_read_pause: Duration,
+  break_after_messages: Option<usize>,
+}
+
+impl MessageConfig {
+  /// Default maximum simulation steps before returning [`SimErrorKind::StepLimitExceeded`].
+  pub const DEFAULT_MAX_STEPS: usize = 100_000;
+
+  /// Default maximum message size in octets (32 KiB).
+  pub const DEFAULT_MAX_MESSAGE_LEN: usize = 32 * 1024;
+
+  /// Creates default message-bordered simulation settings.
+  pub const fn new() -> Self {
+    Self {
+      max_steps: Self::DEFAULT_MAX_STEPS,
+      max_message_len: Self::DEFAULT_MAX_MESSAGE_LEN,
+      min_delay: Duration::ZERO,
+      max_delay: Duration::from_millis(5),
+      slow_read_chance_pct: 15,
+      max_read_pause: Duration::from_millis(10),
+      break_after_messages: None,
+    }
+  }
+
+  /// Sets the maximum number of simulation steps.
+  #[must_use]
+  pub const fn with_max_steps(mut self, max_steps: usize) -> Self {
+    self.max_steps = max_steps;
+    self
+  }
+
+  /// Sets the maximum message size offered to `output` (clamped to at least 1).
+  #[must_use]
+  pub const fn with_max_message_len(mut self, max_message_len: usize) -> Self {
+    self.max_message_len = if max_message_len == 0 {
+      1
+    } else {
+      max_message_len
+    };
+    self
+  }
+
+  /// Sets the inclusive transit delay range per whole message without reordering.
+  #[must_use]
+  pub const fn with_delay_range(mut self, min_delay: Duration, max_delay: Duration) -> Self {
+    self.min_delay = min_delay;
+    self.max_delay = max_delay;
+    self
+  }
+
+  /// Sets the percentage chance (`0..=100`) that a reader pauses between messages.
+  #[must_use]
+  pub const fn with_slow_read_chance_pct(mut self, percent: u32) -> Self {
+    self.slow_read_chance_pct = if percent > 100 { 100 } else { percent };
+    self
+  }
+
+  /// Sets the maximum duration of a simulated read or program pause.
+  #[must_use]
+  pub const fn with_max_read_pause(mut self, max_read_pause: Duration) -> Self {
+    self.max_read_pause = max_read_pause;
+    self
+  }
+
+  /// Configures the carrier to break after `count` total transmitted messages.
+  #[must_use]
+  pub const fn with_break_after_messages(mut self, count: Option<usize>) -> Self {
+    self.break_after_messages = count;
+    self
+  }
+
+  /// Returns the configured maximum message size in octets.
+  pub const fn max_message_len(&self) -> usize {
+    self.max_message_len
+  }
+}
+
+impl Default for MessageConfig {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+struct InFlightMessage {
+  deliver_at: Instant,
+  bytes: Vec<u8>,
+}
+
+struct MessageDirection {
+  in_flight: VecDeque<InFlightMessage>,
+  last_deliver_at: Option<Instant>,
+  ready: VecDeque<Vec<u8>>,
+  border_pending: bool,
+  read_paused_until: Option<Instant>,
+  sender_closed: bool,
+  eof_delivered: bool,
+  receiver_paused: bool,
+  receiver_need_more: bool,
+  receiver_closed: bool,
+}
+
+impl MessageDirection {
+  fn new() -> Self {
+    Self {
+      in_flight: VecDeque::new(),
+      last_deliver_at: None,
+      ready: VecDeque::new(),
+      border_pending: false,
+      read_paused_until: None,
+      sender_closed: false,
+      eof_delivered: false,
+      receiver_paused: false,
+      receiver_need_more: false,
+      receiver_closed: false,
+    }
+  }
+
+  fn push_in_flight(&mut self, deliver_at: Instant, bytes: Vec<u8>) {
+    if bytes.is_empty() || self.receiver_closed {
+      return;
+    }
+
+    let ordered_at = match self.last_deliver_at {
+      Some(prev) if prev > deliver_at => prev,
+      _ => deliver_at,
+    };
+    self.last_deliver_at = Some(ordered_at);
+    self.in_flight.push_back(InFlightMessage {
+      deliver_at: ordered_at,
+      bytes,
+    });
+  }
+
+  fn deliver_due(&mut self, now: Instant) {
+    while let Some(front) = self.in_flight.front() {
+      if front.deliver_at > now {
+        break;
+      }
+
+      if let Some(msg) = self.in_flight.pop_front()
+        && !self.receiver_closed
+      {
+        self.ready.push_back(msg.bytes);
+      }
+    }
+
+    if let Some(until) = self.read_paused_until
+      && until <= now
+    {
+      self.read_paused_until = None;
+    }
+  }
+
+  fn can_deliver_border(&self, now: Instant) -> bool {
+    self.border_pending
+      && !self.receiver_paused
+      && !self.receiver_need_more
+      && !self.receiver_closed
+      && self.read_paused_until.is_none_or(|until| until <= now)
+  }
+
+  fn can_read_message(&self, now: Instant) -> bool {
+    !self.border_pending
+      && !self.ready.is_empty()
+      && !self.receiver_paused
+      && !self.receiver_need_more
+      && !self.receiver_closed
+      && self.read_paused_until.is_none_or(|until| until <= now)
+  }
+
+  fn can_deliver_eof(&self, now: Instant) -> bool {
+    !self.border_pending
+      && self.sender_closed
+      && !self.eof_delivered
+      && !self.receiver_closed
+      && self.in_flight.is_empty()
+      && self.ready.is_empty()
+      && self.read_paused_until.is_none_or(|until| until <= now)
+  }
+
+  fn is_direction_done(&self) -> bool {
+    self.eof_delivered || (self.sender_closed && self.receiver_closed)
+  }
+
+  fn has_undelivered(&self) -> bool {
+    !self.receiver_closed
+      && (self.border_pending || !self.ready.is_empty() || !self.in_flight.is_empty())
+  }
+
+  fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+    if self.receiver_closed {
+      return None;
+    }
+
+    let mut best: Option<Instant> = None;
+
+    if let Some(front) = self.in_flight.front()
+      && front.deliver_at > now
+    {
+      best = Some(front.deliver_at);
+    }
+
+    if let Some(until) = self.read_paused_until
+      && until > now
+      && (self.border_pending
+        || !self.ready.is_empty()
+        || (self.sender_closed && !self.eof_delivered))
+      && !self.receiver_paused
+      && !self.receiver_need_more
+    {
+      best = Some(match best {
+        Some(prev) => prev.min(until),
+        None => until,
+      });
+    }
+
+    best
+  }
+
+  fn clear(&mut self) {
+    self.in_flight.clear();
+    self.ready.clear();
+    self.border_pending = false;
+    self.receiver_need_more = false;
+    self.read_paused_until = None;
+  }
+}
+
+#[derive(Clone, Copy)]
+enum MsgAction {
+  Run(Side),
+  Program(Side),
+  Output(Side),
+  Input(Side),
+  Border(Side),
+  HalfClose(Side),
+  End(Side, EndReason),
+}
+
+/// Deterministic ordered message-bordered simulator (modeling WebSocket message boundaries).
+///
+/// Each non-empty [`Machine::output`] call produces one whole message. Delivery offers the
+/// message's octets through [`Input::Octets`] followed by [`Input::Border`] at the exact boundary
+/// of that message, and [`Input::End`] when the peer finishes sending.
+pub struct MessageSim;
+
+impl MessageSim {
+  /// Constructs both machines with a shared [`MemoryGate`] handle and runs them over the
+  /// message-bordered carrier.
+  ///
+  /// # Errors
+  ///
+  /// Returns the same [`SimError`] cases as [`MessageSim::run`].
+  pub fn run_with<C, S, F>(
+    seed: u64,
+    config: &MessageConfig,
+    memory: MemoryGate,
+    make: F,
+  ) -> Result<(C, S, SimReport), SimError>
+  where
+    C: Machine,
+    S: Machine,
+    F: FnOnce(MemoryGate) -> (C, S),
+  {
+    let (mut client, mut server) = make(memory);
+    let report = Self::run(seed, config, &mut client, &mut server)?;
+    Ok((client, server, report))
+  }
+
+  /// Runs `client` and `server` against each other preserving exact message boundaries.
+  ///
+  /// # Errors
+  ///
+  /// - [`SimErrorKind::Hang`] if no action or future timer remains while messages or peer work
+  ///   are still owed.
+  /// - [`SimErrorKind::StepLimitExceeded`] if `config.max_steps` is reached before completion.
+  /// - [`SimErrorKind::InvalidProgress`] if a machine reports writing more octets than the
+  ///   message buffer or consuming more octets than the message length.
+  pub fn run<C: Machine, S: Machine>(
+    seed: u64,
+    config: &MessageConfig,
+    client: &mut C,
+    server: &mut S,
+  ) -> Result<SimReport, SimError> {
+    let mut rng = Rng::new(seed);
+    let mut now = Instant::ZERO;
+    let mut steps = 0usize;
+    let mut trace = Vec::new();
+
+    let mut c2s = MessageDirection::new();
+    let mut s2c = MessageDirection::new();
+
+    let mut client_output_idle = false;
+    let mut server_output_idle = false;
+    let mut client_end_done = false;
+    let mut server_end_done = false;
+    let mut client_end_pending = false;
+    let mut server_end_pending = false;
+    let mut client_end_retry_ready = false;
+    let mut server_end_retry_ready = false;
+    let mut client_prog_paused_until: Option<Instant> = None;
+    let mut server_prog_paused_until: Option<Instant> = None;
+
+    let mut client_octets: u64 = 0;
+    let mut server_octets: u64 = 0;
+    let mut total_messages: usize = 0;
+    let mut broken = false;
+    let mut break_armed_at: Option<usize> = None;
+
+    let mut room_buf = vec![0u8; config.max_message_len];
+    let mut actions = Vec::with_capacity(12);
+
+    if config.break_after_messages == Some(0) {
+      broken = true;
+      trace.push(TraceEvent::new(
+        now,
+        None,
+        TraceKind::MessageBreak(MessageBreakTrace::new(0)),
+      ));
+    }
+
+    loop {
+      c2s.deliver_due(now);
+      s2c.deliver_due(now);
+
+      if client_prog_paused_until.is_some_and(|t| t <= now) {
+        client_prog_paused_until = None;
+      }
+      if server_prog_paused_until.is_some_and(|t| t <= now) {
+        server_prog_paused_until = None;
+      }
+
+      if let Some(at_msg) = break_armed_at
+        && !broken
+        && c2s.in_flight.is_empty()
+        && s2c.in_flight.is_empty()
+        && c2s.ready.is_empty()
+        && s2c.ready.is_empty()
+        && !c2s.border_pending
+        && !s2c.border_pending
+      {
+        broken = true;
+        c2s.clear();
+        s2c.clear();
+        trace.push(TraceEvent::new(
+          now,
+          None,
+          TraceKind::MessageBreak(MessageBreakTrace::new(at_msg)),
+        ));
+      }
+
+      actions.clear();
+
+      if client.due().is_some_and(|t| t.into() <= now) {
+        actions.push(MsgAction::Run(Side::Client));
+      }
+      if server.due().is_some_and(|t| t.into() <= now) {
+        actions.push(MsgAction::Run(Side::Server));
+      }
+      if client.can_program_step() && client_prog_paused_until.is_none() {
+        actions.push(MsgAction::Program(Side::Client));
+      }
+      if server.can_program_step() && server_prog_paused_until.is_none() {
+        actions.push(MsgAction::Program(Side::Server));
+      }
+      if !broken && break_armed_at.is_none() && !c2s.sender_closed && !client_output_idle {
+        actions.push(MsgAction::Output(Side::Client));
+      }
+      if !broken && break_armed_at.is_none() && !s2c.sender_closed && !server_output_idle {
+        actions.push(MsgAction::Output(Side::Server));
+      }
+
+      if !broken && s2c.can_deliver_border(now) {
+        actions.push(MsgAction::Border(Side::Client));
+      } else if !broken && s2c.can_read_message(now) {
+        actions.push(MsgAction::Input(Side::Client));
+      } else if !broken && s2c.can_deliver_eof(now) {
+        actions.push(MsgAction::HalfClose(Side::Client));
+      }
+
+      if !broken && c2s.can_deliver_border(now) {
+        actions.push(MsgAction::Border(Side::Server));
+      } else if !broken && c2s.can_read_message(now) {
+        actions.push(MsgAction::Input(Side::Server));
+      } else if !broken && c2s.can_deliver_eof(now) {
+        actions.push(MsgAction::HalfClose(Side::Server));
+      }
+
+      let end_reason = if broken {
+        Some(EndReason::Broken)
+      } else if c2s.is_direction_done() && s2c.is_direction_done() {
+        Some(EndReason::Orderly)
+      } else {
+        None
+      };
+
+      if let Some(reason) = end_reason {
+        if !client_end_done && (!client_end_pending || client_end_retry_ready) {
+          actions.push(MsgAction::End(Side::Client, reason));
+        }
+        if !server_end_done && (!server_end_pending || server_end_retry_ready) {
+          actions.push(MsgAction::End(Side::Server, reason));
+        }
+      }
+
+      if actions.is_empty() {
+        let mut next_time: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+          if t > now {
+            next_time = Some(match next_time {
+              Some(prev) => prev.min(t),
+              None => t,
+            });
+          }
+        };
+
+        if !broken {
+          if let Some(t) = c2s.next_wakeup(now) {
+            consider(t);
+          }
+          if let Some(t) = s2c.next_wakeup(now) {
+            consider(t);
+          }
+        }
+        if client.can_program_step()
+          && let Some(t) = client_prog_paused_until
+        {
+          consider(t);
+        }
+        if server.can_program_step()
+          && let Some(t) = server_prog_paused_until
+        {
+          consider(t);
+        }
+        if let Some(t) = client.due() {
+          consider(t.into());
+        }
+        if let Some(t) = server.due() {
+          consider(t.into());
+        }
+
+        if let Some(target) = next_time {
+          if steps >= config.max_steps {
+            return Err(SimError::new(
+              SimErrorKind::StepLimitExceeded,
+              now,
+              steps,
+              trace,
+            ));
+          }
+          steps += 1;
+          trace.push(TraceEvent::new(
+            target,
+            None,
+            TraceKind::TimeJump(TimeJumpTrace::new(now, target)),
+          ));
+          now = target;
+          continue;
+        }
+
+        if let Some(at_msg) = break_armed_at
+          && !broken
+        {
+          broken = true;
+          c2s.clear();
+          s2c.clear();
+          trace.push(TraceEvent::new(
+            now,
+            None,
+            TraceKind::MessageBreak(MessageBreakTrace::new(at_msg)),
+          ));
+          continue;
+        }
+
+        let msgs_left = !broken && (c2s.has_undelivered() || s2c.has_undelivered());
+
+        if client.is_owed()
+          || server.is_owed()
+          || msgs_left
+          || client_end_pending
+          || server_end_pending
+        {
+          return Err(SimError::new(SimErrorKind::Hang, now, steps, trace));
+        }
+
+        return Ok(SimReport::new(
+          now,
+          steps,
+          client_octets,
+          server_octets,
+          trace,
+        ));
+      }
+
+      if steps >= config.max_steps {
+        return Err(SimError::new(
+          SimErrorKind::StepLimitExceeded,
+          now,
+          steps,
+          trace,
+        ));
+      }
+      steps += 1;
+
+      let idx = rng.range_usize(0, actions.len() - 1);
+      match actions[idx] {
+        MsgAction::Run(Side::Client) => {
+          client.run(C::Instant::from(now));
+          client_output_idle = false;
+          s2c.receiver_paused = false;
+          s2c.receiver_need_more = false;
+          if client_end_pending {
+            client_end_retry_ready = true;
+          }
+          trace.push(TraceEvent::new(now, Some(Side::Client), TraceKind::Run));
+        }
+        MsgAction::Run(Side::Server) => {
+          server.run(S::Instant::from(now));
+          server_output_idle = false;
+          c2s.receiver_paused = false;
+          c2s.receiver_need_more = false;
+          if server_end_pending {
+            server_end_retry_ready = true;
+          }
+          trace.push(TraceEvent::new(now, Some(Side::Server), TraceKind::Run));
+        }
+        MsgAction::Program(Side::Client) => {
+          let action = draw_program_action(&mut rng);
+          client.program_step(C::Instant::from(now), action);
+          client_output_idle = false;
+          s2c.receiver_paused = false;
+          s2c.receiver_need_more = false;
+          if client_end_pending {
+            client_end_retry_ready = true;
+          }
+          if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
+            let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
+            client_prog_paused_until = Some(now.saturating_add(pause));
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Client),
+            TraceKind::Program(ProgramTrace::new(action)),
+          ));
+        }
+        MsgAction::Program(Side::Server) => {
+          let action = draw_program_action(&mut rng);
+          server.program_step(S::Instant::from(now), action);
+          server_output_idle = false;
+          c2s.receiver_paused = false;
+          c2s.receiver_need_more = false;
+          if server_end_pending {
+            server_end_retry_ready = true;
+          }
+          if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
+            let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
+            server_prog_paused_until = Some(now.saturating_add(pause));
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Server),
+            TraceKind::Program(ProgramTrace::new(action)),
+          ));
+        }
+        MsgAction::Output(Side::Client) => {
+          let cap = config.max_message_len;
+          let left: Left = {
+            let mut room = C::Room::from(&mut room_buf[..cap]);
+            client.output(C::Instant::from(now), &mut room).into()
+          };
+          if left.written() > cap {
+            return Err(SimError::new(
+              SimErrorKind::InvalidProgress,
+              now,
+              steps,
+              trace,
+            ));
+          }
+          let bytes = room_buf[..left.written()].to_vec();
+          let sent = bytes.len();
+          if sent > 0 {
+            client_octets += sent as u64;
+            total_messages += 1;
+            s2c.receiver_paused = false;
+            s2c.receiver_need_more = false;
+            let deliver_at = now.saturating_add(random_duration(
+              &mut rng,
+              config.min_delay,
+              config.max_delay,
+            ));
+            c2s.push_in_flight(deliver_at, bytes);
+            if config.break_after_messages == Some(total_messages) {
+              break_armed_at = Some(total_messages);
+            }
+          }
+          match left.need() {
+            OutputNeed::More => {}
+            OutputNeed::Idle => client_output_idle = true,
+            OutputNeed::Closed => {
+              c2s.sender_closed = true;
+              client_output_idle = true;
+            }
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Client),
+            TraceKind::MessageOutput(MessageTrace::new(sent)),
+          ));
+        }
+        MsgAction::Output(Side::Server) => {
+          let cap = config.max_message_len;
+          let left: Left = {
+            let mut room = S::Room::from(&mut room_buf[..cap]);
+            server.output(S::Instant::from(now), &mut room).into()
+          };
+          if left.written() > cap {
+            return Err(SimError::new(
+              SimErrorKind::InvalidProgress,
+              now,
+              steps,
+              trace,
+            ));
+          }
+          let bytes = room_buf[..left.written()].to_vec();
+          let sent = bytes.len();
+          if sent > 0 {
+            server_octets += sent as u64;
+            total_messages += 1;
+            c2s.receiver_paused = false;
+            c2s.receiver_need_more = false;
+            let deliver_at = now.saturating_add(random_duration(
+              &mut rng,
+              config.min_delay,
+              config.max_delay,
+            ));
+            s2c.push_in_flight(deliver_at, bytes);
+            if config.break_after_messages == Some(total_messages) {
+              break_armed_at = Some(total_messages);
+            }
+          }
+          match left.need() {
+            OutputNeed::More => {}
+            OutputNeed::Idle => server_output_idle = true,
+            OutputNeed::Closed => {
+              s2c.sender_closed = true;
+              server_output_idle = true;
+            }
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Server),
+            TraceKind::MessageOutput(MessageTrace::new(sent)),
+          ));
+        }
+        MsgAction::Input(Side::Client) => {
+          let mut msg = s2c.ready.pop_front().expect("message ready");
+          let msg_len = msg.len();
+          let took: Took = client
+            .input(C::Instant::from(now), Input::Octets(&mut msg))
+            .into();
+          if took.taken() > msg_len {
+            return Err(SimError::new(
+              SimErrorKind::InvalidProgress,
+              now,
+              steps,
+              trace,
+            ));
+          }
+          if took.taken() == msg_len {
+            s2c.border_pending = true;
+            client_output_idle = false;
+            s2c.receiver_need_more = false;
+          } else {
+            msg.drain(..took.taken());
+            s2c.ready.push_front(msg);
+            if took.taken() > 0 {
+              client_output_idle = false;
+              s2c.receiver_need_more = false;
+            } else if matches!(took.need(), InputNeed::Ready) {
+              s2c.receiver_need_more = true;
+            }
+          }
+          match took.need() {
+            InputNeed::Ready => {}
+            InputNeed::Paused => s2c.receiver_paused = true,
+            InputNeed::Closed => {
+              s2c.receiver_closed = true;
+              s2c.clear();
+              client_output_idle = false;
+            }
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Client),
+            TraceKind::MessageInput(MessageTrace::new(took.taken())),
+          ));
+        }
+        MsgAction::Input(Side::Server) => {
+          let mut msg = c2s.ready.pop_front().expect("message ready");
+          let msg_len = msg.len();
+          let took: Took = server
+            .input(S::Instant::from(now), Input::Octets(&mut msg))
+            .into();
+          if took.taken() > msg_len {
+            return Err(SimError::new(
+              SimErrorKind::InvalidProgress,
+              now,
+              steps,
+              trace,
+            ));
+          }
+          if took.taken() == msg_len {
+            c2s.border_pending = true;
+            server_output_idle = false;
+            c2s.receiver_need_more = false;
+          } else {
+            msg.drain(..took.taken());
+            c2s.ready.push_front(msg);
+            if took.taken() > 0 {
+              server_output_idle = false;
+              c2s.receiver_need_more = false;
+            } else if matches!(took.need(), InputNeed::Ready) {
+              c2s.receiver_need_more = true;
+            }
+          }
+          match took.need() {
+            InputNeed::Ready => {}
+            InputNeed::Paused => c2s.receiver_paused = true,
+            InputNeed::Closed => {
+              c2s.receiver_closed = true;
+              c2s.clear();
+              server_output_idle = false;
+            }
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Server),
+            TraceKind::MessageInput(MessageTrace::new(took.taken())),
+          ));
+        }
+        MsgAction::Border(Side::Client) => {
+          let took: Took = client.input(C::Instant::from(now), Input::Border).into();
+          s2c.border_pending = false;
+          client_output_idle = false;
+          match took.need() {
+            InputNeed::Ready => {}
+            InputNeed::Paused => s2c.receiver_paused = true,
+            InputNeed::Closed => {
+              s2c.receiver_closed = true;
+              s2c.clear();
+            }
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Client),
+            TraceKind::MessageBorder,
+          ));
+          if !s2c.ready.is_empty()
+            && !s2c.receiver_closed
+            && !config.max_read_pause.is_zero()
+            && rng.chance_percent(config.slow_read_chance_pct)
+          {
+            let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
+            let until = now.saturating_add(pause);
+            s2c.read_paused_until = Some(until);
+            trace.push(TraceEvent::new(
+              now,
+              Some(Side::Client),
+              TraceKind::ReadPause(ReadPauseTrace::new(until)),
+            ));
+          }
+        }
+        MsgAction::Border(Side::Server) => {
+          let took: Took = server.input(S::Instant::from(now), Input::Border).into();
+          c2s.border_pending = false;
+          server_output_idle = false;
+          match took.need() {
+            InputNeed::Ready => {}
+            InputNeed::Paused => c2s.receiver_paused = true,
+            InputNeed::Closed => {
+              c2s.receiver_closed = true;
+              c2s.clear();
+            }
+          }
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Server),
+            TraceKind::MessageBorder,
+          ));
+          if !c2s.ready.is_empty()
+            && !c2s.receiver_closed
+            && !config.max_read_pause.is_zero()
+            && rng.chance_percent(config.slow_read_chance_pct)
+          {
+            let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
+            let until = now.saturating_add(pause);
+            c2s.read_paused_until = Some(until);
+            trace.push(TraceEvent::new(
+              now,
+              Some(Side::Server),
+              TraceKind::ReadPause(ReadPauseTrace::new(until)),
+            ));
+          }
+        }
+        MsgAction::HalfClose(Side::Client) => {
+          let _ = client.input(C::Instant::from(now), Input::End);
+          s2c.eof_delivered = true;
+          client_output_idle = false;
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Client),
+            TraceKind::HalfClose,
+          ));
+        }
+        MsgAction::HalfClose(Side::Server) => {
+          let _ = server.input(S::Instant::from(now), Input::End);
+          c2s.eof_delivered = true;
+          server_output_idle = false;
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Server),
+            TraceKind::HalfClose,
+          ));
+        }
+        MsgAction::End(Side::Client, reason) => {
+          let ended = client
+            .end(C::Instant::from(now), C::End::from(reason))
+            .into();
+          match ended.status() {
+            EndStatus::Done => {
+              client_end_done = true;
+              client_end_pending = false;
+              client_end_retry_ready = false;
+            }
+            EndStatus::Pending => {
+              client_end_pending = true;
+              client_end_retry_ready = false;
+            }
+          }
+          client_output_idle = false;
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Client),
+            TraceKind::End(EndTrace::new(reason, ended.status())),
+          ));
+        }
+        MsgAction::End(Side::Server, reason) => {
+          let ended = server
+            .end(S::Instant::from(now), S::End::from(reason))
+            .into();
+          match ended.status() {
+            EndStatus::Done => {
+              server_end_done = true;
+              server_end_pending = false;
+              server_end_retry_ready = false;
+            }
+            EndStatus::Pending => {
+              server_end_pending = true;
+              server_end_retry_ready = false;
+            }
+          }
+          server_output_idle = false;
+          trace.push(TraceEvent::new(
+            now,
+            Some(Side::Server),
+            TraceKind::End(EndTrace::new(reason, ended.status())),
+          ));
+        }
+      }
+    }
+  }
+}

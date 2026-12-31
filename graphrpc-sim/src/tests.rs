@@ -1,0 +1,2400 @@
+use core::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+
+use super::{
+  EndReason, EndStatus, Ended, Input, Instant, Left, Machine, MemoryGate, MemoryRefused,
+  MemoryRule, MessageConfig, MessageSim, PipeConfig, PipeSim, ProgramAction, Room, Side,
+  SimErrorKind, StreamAction, StreamConfig, StreamDirection, StreamId, StreamMachine, StreamSignal,
+  StreamSim, Took, TraceKind,
+};
+
+// ── Test machine 1: Echo ────────────────────────────────────────────────────────────────────
+
+struct EchoClient {
+  to_send: Vec<u8>,
+  sent: usize,
+  received: Vec<u8>,
+  expected_len: usize,
+  peer_eof: bool,
+  ended_reason: Option<EndReason>,
+}
+
+impl EchoClient {
+  fn new(payload: Vec<u8>) -> Self {
+    let expected_len = payload.len();
+    Self {
+      to_send: payload,
+      sent: 0,
+      received: Vec::new(),
+      expected_len,
+      peer_eof: false,
+      ended_reason: None,
+    }
+  }
+}
+
+impl Machine for EchoClient {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self.received.extend_from_slice(octets);
+        Took::ready(octets.len())
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    if self.sent >= self.to_send.len() {
+      return Left::closed(0);
+    }
+    let n = room.write(&self.to_send[self.sent..]);
+    self.sent += n;
+    if self.sent >= self.to_send.len() {
+      Left::closed(n)
+    } else {
+      Left::more(n)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended_reason = Some(why);
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    if matches!(self.ended_reason, Some(EndReason::Broken)) {
+      return false;
+    }
+    self.received.len() < self.expected_len || !self.peer_eof
+  }
+}
+
+struct EchoServer {
+  pending: VecDeque<u8>,
+  peer_eof: bool,
+  broken: bool,
+  ended_reason: Option<EndReason>,
+}
+
+impl EchoServer {
+  fn new() -> Self {
+    Self {
+      pending: VecDeque::new(),
+      peer_eof: false,
+      broken: false,
+      ended_reason: None,
+    }
+  }
+}
+
+impl Machine for EchoServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self.pending.extend(octets.iter().copied());
+        Took::ready(octets.len())
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    let mut written = 0;
+    while room.remaining() > 0 {
+      let Some(b) = self.pending.pop_front() else {
+        break;
+      };
+      written += room.write(&[b]);
+    }
+
+    if !self.pending.is_empty() {
+      Left::more(written)
+    } else if self.peer_eof {
+      Left::closed(written)
+    } else {
+      Left::idle(written)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended_reason = Some(why);
+    if matches!(why, EndReason::Broken | EndReason::Shutdown) {
+      self.broken = true;
+      self.pending.clear();
+    }
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.broken && !self.pending.is_empty()
+  }
+}
+
+// ── Test machine 2: Keeps one octet back (caught as a hang) ────────────────────────────────
+
+struct HoldOneServer {
+  held: VecDeque<u8>,
+}
+
+impl HoldOneServer {
+  fn new() -> Self {
+    Self {
+      held: VecDeque::new(),
+    }
+  }
+}
+
+impl Machine for HoldOneServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self.held.extend(octets.iter().copied());
+        Took::ready(octets.len())
+      }
+      Input::Border | Input::End => Took::ready(0),
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    let mut written = 0;
+    while self.held.len() > 1 && room.remaining() > 0 {
+      if let Some(b) = self.held.pop_front() {
+        written += room.write(&[b]);
+      }
+    }
+    if self.held.len() > 1 {
+      Left::more(written)
+    } else {
+      Left::idle(written)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.held.is_empty()
+  }
+}
+
+// ── Test machine 3: Answers differently by incoming piece size ─────────────────────────────
+
+struct ChunkDependentServer {
+  pending: VecDeque<u8>,
+  peer_eof: bool,
+}
+
+impl ChunkDependentServer {
+  fn new() -> Self {
+    Self {
+      pending: VecDeque::new(),
+      peer_eof: false,
+    }
+  }
+}
+
+impl Machine for ChunkDependentServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        let marker = (octets.len().min(u8::MAX as usize)) as u8;
+        self.pending.push_back(marker);
+        self.pending.extend(octets.iter().copied());
+        Took::ready(octets.len())
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    let mut written = 0;
+    while room.remaining() > 0 {
+      let Some(b) = self.pending.pop_front() else {
+        break;
+      };
+      written += room.write(&[b]);
+    }
+    if !self.pending.is_empty() {
+      Left::more(written)
+    } else if self.peer_eof {
+      Left::closed(written)
+    } else {
+      Left::idle(written)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.pending.is_empty()
+  }
+}
+
+struct CollectingClient {
+  to_send: Vec<u8>,
+  sent: usize,
+  received: Vec<u8>,
+  peer_eof: bool,
+}
+
+impl CollectingClient {
+  fn new(payload: Vec<u8>) -> Self {
+    Self {
+      to_send: payload,
+      sent: 0,
+      received: Vec::new(),
+      peer_eof: false,
+    }
+  }
+}
+
+impl Machine for CollectingClient {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self.received.extend_from_slice(octets);
+        Took::ready(octets.len())
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    if self.sent >= self.to_send.len() {
+      return Left::closed(0);
+    }
+    let n = room.write(&self.to_send[self.sent..]);
+    self.sent += n;
+    if self.sent >= self.to_send.len() {
+      Left::closed(n)
+    } else {
+      Left::more(n)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.peer_eof
+  }
+}
+
+// ── Pipe tests: echo, hang, chunk-size divergence, half-close, pacing, end-retry, memory ───
+
+#[test]
+fn echo_machine_round_trips_orderly_and_traces_match_for_equal_seeds() {
+  let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+  let config = PipeConfig::new()
+    .with_max_chunk(37)
+    .with_max_write_room(53)
+    .with_delay_range(Duration::from_micros(50), Duration::from_millis(3))
+    .with_slow_read_chance_pct(25)
+    .with_max_read_pause(Duration::from_millis(4));
+
+  for seed in 1u64..=25 {
+    let mut c1 = EchoClient::new(payload.clone());
+    let mut s1 = EchoServer::new();
+    let r1 = PipeSim::run(seed, &config, &mut c1, &mut s1).expect("echo run 1");
+    assert_eq!(c1.received, payload);
+    assert_eq!(c1.ended_reason, Some(EndReason::Orderly));
+    assert_eq!(s1.ended_reason, Some(EndReason::Orderly));
+    assert_eq!(r1.client_octets(), payload.len() as u64);
+    assert_eq!(r1.server_octets(), payload.len() as u64);
+    assert!(
+      r1.trace()
+        .iter()
+        .any(|ev| ev.kind() == TraceKind::HalfClose)
+    );
+
+    let mut c2 = EchoClient::new(payload.clone());
+    let mut s2 = EchoServer::new();
+    let r2 = PipeSim::run(seed, &config, &mut c2, &mut s2).expect("echo run 2");
+    assert_eq!(c2.received, payload);
+    assert_eq!(r1.trace(), r2.trace());
+    assert_eq!(r1, r2);
+  }
+}
+
+#[test]
+fn half_close_allows_reverse_direction_to_continue_before_orderly_end() {
+  struct AnswerAfterHalfCloseServer {
+    got_eof: bool,
+    response: Vec<u8>,
+    sent: usize,
+    ended: Option<EndReason>,
+  }
+
+  impl Machine for AnswerAfterHalfCloseServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(octets) => Took::ready(octets.len()),
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.got_eof = true;
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if !self.got_eof {
+        return Left::idle(0);
+      }
+      let n = room.write(&self.response[self.sent..]);
+      self.sent += n;
+      if self.sent >= self.response.len() {
+        Left::closed(n)
+      } else {
+        Left::more(n)
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+      self.ended = Some(why);
+      Ended::done()
+    }
+
+    fn is_owed(&self) -> bool {
+      self.sent < self.response.len()
+    }
+  }
+
+  let response: Vec<u8> = (0..200).map(|i| i as u8).collect();
+  let config = PipeConfig::new().with_max_chunk(17).with_max_write_room(23);
+  let mut client = CollectingClient::new(b"go".to_vec());
+  let mut server = AnswerAfterHalfCloseServer {
+    got_eof: false,
+    response: response.clone(),
+    sent: 0,
+    ended: None,
+  };
+
+  let report = PipeSim::run(11, &config, &mut client, &mut server).expect("half-close run");
+  assert_eq!(client.received, response);
+  assert_eq!(server.ended, Some(EndReason::Orderly));
+  let half_close_pos = report
+    .trace()
+    .iter()
+    .position(|ev| ev.side() == Some(Side::Server) && ev.kind() == TraceKind::HalfClose)
+    .expect("server saw half-close");
+  let server_out_pos = report
+    .trace()
+    .iter()
+    .position(|ev| {
+      ev.side() == Some(Side::Server) && matches!(ev.kind(), TraceKind::Output(o) if o.octets() > 0)
+    })
+    .expect("server wrote after half-close");
+  assert!(half_close_pos < server_out_pos);
+}
+
+#[test]
+fn end_may_be_asked_again_after_pending_until_done() {
+  struct PendingEndServer {
+    inner: EchoServer,
+    finish_at: Option<Instant>,
+    handler_done: bool,
+    end_calls: usize,
+  }
+
+  impl Machine for PendingEndServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, now: Instant, input: Input<'_>) -> Self::Took {
+      self.inner.input(now, input)
+    }
+
+    fn output(&mut self, now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      self.inner.output(now, room)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      self.finish_at
+    }
+
+    fn run(&mut self, now: Instant) {
+      if self.finish_at.is_some_and(|t| now >= t) {
+        self.finish_at = None;
+        self.handler_done = true;
+      }
+    }
+
+    fn end(&mut self, now: Instant, why: Self::End) -> Self::Ended {
+      self.end_calls += 1;
+      let _ = self.inner.end(now, why);
+      if self.handler_done {
+        Ended::done()
+      } else {
+        self.finish_at = Some(now.saturating_add(Duration::from_millis(10)));
+        Ended::pending()
+      }
+    }
+
+    fn is_owed(&self) -> bool {
+      self.inner.is_owed() || !self.handler_done
+    }
+  }
+
+  let payload = b"mutation-outlives-carrier".to_vec();
+  let config = PipeConfig::new().with_delay(Duration::from_millis(1));
+  let mut client = EchoClient::new(payload.clone());
+  let mut server = PendingEndServer {
+    inner: EchoServer::new(),
+    finish_at: None,
+    handler_done: false,
+    end_calls: 0,
+  };
+
+  let report = PipeSim::run(7, &config, &mut client, &mut server).expect("pending end completes");
+  assert_eq!(client.received, payload);
+  assert_eq!(server.end_calls, 2);
+  assert!(report.at() >= Instant::from_millis(10));
+
+  let server_ends: Vec<EndStatus> = report
+    .trace()
+    .iter()
+    .filter_map(|ev| match (ev.side(), ev.kind()) {
+      (Some(Side::Server), TraceKind::End(e)) => Some(e.status()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(server_ends, vec![EndStatus::Pending, EndStatus::Done]);
+}
+
+#[test]
+fn pipe_rate_delay_and_max_held_enforce_100mbit_20ms_32kib_budget() {
+  let config = PipeConfig::paced(100_000_000, Duration::from_millis(20), 32 * 1024)
+    .with_max_chunk(4096)
+    .with_max_write_room(8192)
+    .with_slow_read_chance_pct(0);
+
+  assert_eq!(config.rate_bytes_per_sec(), Some(12_500_000));
+  assert_eq!(config.min_delay(), Duration::from_millis(20));
+  assert_eq!(config.max_delay(), Duration::from_millis(20));
+  assert_eq!(config.max_held(), Some(32 * 1024));
+
+  let payload: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+  let mut client = EchoClient::new(payload.clone());
+  let mut server = EchoServer::new();
+  let report = PipeSim::run(19, &config, &mut client, &mut server).expect("paced pipe run");
+
+  assert_eq!(client.received, payload);
+  // At least one round-trip (40 ms) plus serialization time for 128 KiB at 100 Mbit/s (~10.48 ms).
+  assert!(
+    report.at() >= Instant::from_millis(50),
+    "expected >= 50 ms virtual time, got {}",
+    report.at()
+  );
+
+  // Verify max_held actively throttles a sender when the receiver pauses reading.
+  struct DelayedReaderServer {
+    unpause_at: Instant,
+    paused: bool,
+    inner: EchoServer,
+  }
+
+  impl Machine for DelayedReaderServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, now: Instant, input: Input<'_>) -> Self::Took {
+      if self.paused && now < self.unpause_at {
+        return Took::paused(0);
+      }
+      self.inner.input(now, input)
+    }
+
+    fn output(&mut self, now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      self.inner.output(now, room)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      if self.paused {
+        Some(self.unpause_at)
+      } else {
+        None
+      }
+    }
+
+    fn run(&mut self, now: Instant) {
+      if now >= self.unpause_at {
+        self.paused = false;
+      }
+    }
+
+    fn end(&mut self, now: Instant, why: Self::End) -> Self::Ended {
+      self.inner.end(now, why)
+    }
+
+    fn is_owed(&self) -> bool {
+      self.inner.is_owed()
+    }
+  }
+
+  let tiny_cap = PipeConfig::new()
+    .with_delay(Duration::ZERO)
+    .with_max_write_room(64)
+    .with_max_chunk(64)
+    .with_max_held(Some(32))
+    .with_slow_read_chance_pct(0);
+  let small_payload = vec![0x5a; 128];
+  let mut c = EchoClient::new(small_payload.clone());
+  let mut s = DelayedReaderServer {
+    unpause_at: Instant::from_millis(50),
+    paused: true,
+    inner: EchoServer::new(),
+  };
+  let rep = PipeSim::run(3, &tiny_cap, &mut c, &mut s).expect("max_held throttled run");
+  assert_eq!(c.received, small_payload);
+
+  // Before the server unpauses at 50 ms, client could emit at most 32 octets into c2s.
+  let sent_before_unpause: usize = rep
+    .trace()
+    .iter()
+    .filter(|ev| ev.at() < Instant::from_millis(50) && ev.side() == Some(Side::Client))
+    .filter_map(|ev| match ev.kind() {
+      TraceKind::Output(o) => Some(o.octets()),
+      _ => None,
+    })
+    .sum();
+  assert!(
+    sent_before_unpause <= 32,
+    "pipe held {sent_before_unpause} > 32 octets while receiver was paused"
+  );
+}
+
+#[test]
+fn memory_gate_refuses_kth_request_in_run_with() {
+  struct AllocatingEchoServer {
+    gate: MemoryGate,
+    inner: EchoServer,
+    refused: usize,
+  }
+
+  impl Machine for AllocatingEchoServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(octets) => {
+          if self.gate.ask().is_err() {
+            self.refused += 1;
+            return Took::closed(0);
+          }
+          self.inner.input(now, Input::Octets(octets))
+        }
+        other => self.inner.input(now, other),
+      }
+    }
+
+    fn output(&mut self, now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if self.refused > 0 {
+        return Left::idle(0);
+      }
+      self.inner.output(now, room)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, now: Instant, why: Self::End) -> Self::Ended {
+      self.inner.end(now, why)
+    }
+
+    fn is_owed(&self) -> bool {
+      self.inner.is_owed()
+    }
+  }
+
+  let payload = b"abcdef0123456789".to_vec();
+  let config = PipeConfig::new()
+    .with_max_chunk(4)
+    .with_max_write_room(4)
+    .with_delay(Duration::ZERO)
+    .with_slow_read_chance_pct(0);
+
+  let baseline_gate = MemoryGate::unlimited();
+  assert_eq!(baseline_gate.rule(), MemoryRule::Unlimited);
+  let (c, s, _) = PipeSim::run_with(9, &config, baseline_gate.clone(), |mem| {
+    (
+      EchoClient::new(payload.clone()),
+      AllocatingEchoServer {
+        gate: mem,
+        inner: EchoServer::new(),
+        refused: 0,
+      },
+    )
+  })
+  .expect("unlimited memory run");
+  assert_eq!(c.received, payload);
+  assert_eq!(s.refused, 0);
+  let total_asks = baseline_gate.asks();
+  assert!(total_asks >= 4);
+
+  // Refusing the k-th asking for memory is caught at every k in 0..total_asks.
+  for k in 0..total_asks {
+    let gate = MemoryGate::refuse_only(k);
+    assert_eq!(gate.rule(), MemoryRule::RefuseOnly(k));
+    let res = PipeSim::run_with(9, &config, gate.clone(), |mem| {
+      (
+        EchoClient::new(payload.clone()),
+        AllocatingEchoServer {
+          gate: mem,
+          inner: EchoServer::new(),
+          refused: 0,
+        },
+      )
+    });
+    let Err(err) = res else {
+      panic!("expected hang");
+    };
+    assert_eq!(err.kind(), SimErrorKind::Hang);
+    assert_eq!(gate.refusals(), 1);
+  }
+
+  // Verify RefuseFrom refuses k and every subsequent ask, and reset works cleanly.
+  let from_gate = MemoryGate::refuse_from(2);
+  assert_eq!(from_gate.rule(), MemoryRule::RefuseFrom(2));
+  assert_eq!(from_gate.ask(), Ok(()));
+  assert_eq!(from_gate.ask(), Ok(()));
+  assert_eq!(from_gate.ask(), Err(MemoryRefused));
+  assert_eq!(from_gate.ask(), Err(MemoryRefused));
+  assert_eq!(from_gate.asks(), 4);
+  assert_eq!(from_gate.refusals(), 2);
+  from_gate.reset();
+  assert_eq!(from_gate.asks(), 0);
+  assert_eq!(from_gate.refusals(), 0);
+  assert_eq!(from_gate.ask(), Ok(()));
+}
+
+#[test]
+fn octet_holder_machine_is_caught_as_hang() {
+  let payload = b"keep one octet back".to_vec();
+  let config = PipeConfig::new().with_max_chunk(7);
+
+  for seed in 1u64..=10 {
+    let mut client = EchoClient::new(payload.clone());
+    let mut server = HoldOneServer::new();
+    let err = PipeSim::run(seed, &config, &mut client, &mut server).unwrap_err();
+    assert_eq!(err.kind(), SimErrorKind::Hang);
+    assert_eq!(client.received.len(), payload.len() - 1);
+    assert_eq!(server.held.len(), 1);
+    assert!(!err.trace().is_empty());
+  }
+}
+
+#[test]
+fn chunk_size_dependent_machine_is_caught_by_comparing_seeds() {
+  let payload: Vec<u8> = (0..128).map(|i| (i * 3) as u8).collect();
+  let config = PipeConfig::new().with_max_chunk(32).with_max_write_room(64);
+
+  let mut baseline: Option<Vec<u8>> = None;
+  let mut saw_difference = false;
+
+  for seed in 1u64..=20 {
+    let mut client = CollectingClient::new(payload.clone());
+    let mut server = ChunkDependentServer::new();
+    PipeSim::run(seed, &config, &mut client, &mut server).expect("chunk-dependent run finishes");
+
+    match &baseline {
+      None => baseline = Some(client.received),
+      Some(first) if first != &client.received => {
+        saw_difference = true;
+        break;
+      }
+      Some(_) => {}
+    }
+  }
+
+  assert!(
+    saw_difference,
+    "comparing seeds must expose a machine whose answer depends on piece sizes"
+  );
+}
+
+#[test]
+fn pipe_break_at_exact_octet_notifies_both_sides() {
+  let payload = vec![0xab; 100];
+  let config = PipeConfig::new()
+    .with_max_chunk(16)
+    .with_break_after_octets(Some(17));
+
+  let mut client = EchoClient::new(payload);
+  let mut server = EchoServer::new();
+  let report = PipeSim::run(42, &config, &mut client, &mut server).expect("clean break handling");
+
+  assert_eq!(report.client_octets() + report.server_octets(), 17);
+  assert_eq!(client.ended_reason, Some(EndReason::Broken));
+  assert_eq!(server.ended_reason, Some(EndReason::Broken));
+  assert!(
+    report
+      .trace()
+      .iter()
+      .any(|ev| { matches!(ev.kind(), TraceKind::PipeBreak(b) if b.at_octet() == 17) })
+  );
+}
+
+#[test]
+fn seeded_program_steps_drive_take_give_stop_and_idle_deterministically() {
+  struct ProgramDrivenClient {
+    to_give: usize,
+    given: usize,
+    pending_out: VecDeque<u8>,
+    received_in: VecDeque<u8>,
+    taken: usize,
+    stopped: bool,
+    peer_eof: bool,
+    actions_seen: Vec<ProgramAction>,
+  }
+
+  impl ProgramDrivenClient {
+    fn new(count: usize) -> Self {
+      Self {
+        to_give: count,
+        given: 0,
+        pending_out: VecDeque::new(),
+        received_in: VecDeque::new(),
+        taken: 0,
+        stopped: false,
+        peer_eof: false,
+        actions_seen: Vec::new(),
+      }
+    }
+  }
+
+  impl Machine for ProgramDrivenClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(octets) => {
+          self.received_in.extend(octets.iter().copied());
+          Took::ready(octets.len())
+        }
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.peer_eof = true;
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      let mut written = 0;
+      while room.remaining() > 0 {
+        let Some(b) = self.pending_out.pop_front() else {
+          break;
+        };
+        written += room.write(&[b]);
+      }
+      if !self.pending_out.is_empty() {
+        Left::more(written)
+      } else if self.given >= self.to_give || self.stopped {
+        Left::closed(written)
+      } else {
+        Left::idle(written)
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+
+    fn can_program_step(&self) -> bool {
+      (!self.stopped && self.given < self.to_give) || !self.received_in.is_empty()
+    }
+
+    fn program_step(&mut self, _now: Instant, action: ProgramAction) {
+      self.actions_seen.push(action);
+      match action {
+        ProgramAction::Give if !self.stopped && self.given < self.to_give => {
+          self.pending_out.push_back(self.given as u8);
+          self.given += 1;
+        }
+        ProgramAction::Take => {
+          if self.received_in.pop_front().is_some() {
+            self.taken += 1;
+          }
+        }
+        ProgramAction::Stop if self.given >= 2 => {
+          self.stopped = true;
+        }
+        ProgramAction::Give | ProgramAction::Stop | ProgramAction::Idle => {}
+      }
+    }
+
+    fn is_owed(&self) -> bool {
+      !self.peer_eof || !self.received_in.is_empty()
+    }
+  }
+
+  let config = PipeConfig::new().with_max_read_pause(Duration::from_millis(2));
+  let mut c1 = ProgramDrivenClient::new(8);
+  let mut s1 = EchoServer::new();
+  let r1 = PipeSim::run(777, &config, &mut c1, &mut s1).expect("program run 1");
+
+  let mut c2 = ProgramDrivenClient::new(8);
+  let mut s2 = EchoServer::new();
+  let r2 = PipeSim::run(777, &config, &mut c2, &mut s2).expect("program run 2");
+
+  assert_eq!(r1, r2);
+  assert_eq!(c1.actions_seen, c2.actions_seen);
+  assert_eq!(c1.taken, c1.given);
+  assert!(
+    r1.trace()
+      .iter()
+      .any(|ev| matches!(ev.kind(), TraceKind::Program(_)))
+  );
+}
+
+// ── Timer jump, step limit, and custom associated types (including custom Instant) ─────────
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct CustomInstant(u64);
+
+impl From<Instant> for CustomInstant {
+  fn from(value: Instant) -> Self {
+    Self(value.as_duration().as_nanos() as u64)
+  }
+}
+
+impl From<CustomInstant> for Instant {
+  fn from(value: CustomInstant) -> Self {
+    Instant::from_nanos(value.0)
+  }
+}
+
+struct CustomTook(usize);
+impl From<CustomTook> for Took {
+  fn from(value: CustomTook) -> Self {
+    Took::ready(value.0)
+  }
+}
+
+struct CustomRoom<'a>(&'a mut [u8]);
+impl<'a> From<&'a mut [u8]> for CustomRoom<'a> {
+  fn from(buf: &'a mut [u8]) -> Self {
+    Self(buf)
+  }
+}
+
+struct CustomLeft {
+  n: usize,
+  done: bool,
+}
+impl From<CustomLeft> for Left {
+  fn from(value: CustomLeft) -> Self {
+    if value.done {
+      Left::closed(value.n)
+    } else if value.n == 0 {
+      Left::idle(0)
+    } else {
+      Left::more(value.n)
+    }
+  }
+}
+
+struct CustomEnd(EndReason);
+impl From<EndReason> for CustomEnd {
+  fn from(reason: EndReason) -> Self {
+    Self(reason)
+  }
+}
+
+struct CustomEnded;
+impl From<CustomEnded> for Ended {
+  fn from(_: CustomEnded) -> Self {
+    Ended::done()
+  }
+}
+
+struct CustomTypeMachine {
+  wake_at: Option<CustomInstant>,
+  fired: bool,
+  sent: bool,
+  received: Vec<u8>,
+  peer_eof: bool,
+}
+
+impl Machine for CustomTypeMachine {
+  type Instant = CustomInstant;
+  type Took = CustomTook;
+  type Room<'a> = CustomRoom<'a>;
+  type Left = CustomLeft;
+  type End = CustomEnd;
+  type Ended = CustomEnded;
+
+  fn input(&mut self, _now: CustomInstant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self.received.extend_from_slice(octets);
+        CustomTook(octets.len())
+      }
+      Input::Border => CustomTook(0),
+      Input::End => {
+        self.peer_eof = true;
+        CustomTook(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: CustomInstant, room: &mut Self::Room<'_>) -> Self::Left {
+    if !self.fired {
+      return CustomLeft { n: 0, done: false };
+    }
+    if self.sent {
+      return CustomLeft { n: 0, done: true };
+    }
+    let msg = b"custom";
+    let n = msg.len().min(room.0.len());
+    room.0[..n].copy_from_slice(&msg[..n]);
+    self.sent = n == msg.len();
+    CustomLeft { n, done: self.sent }
+  }
+
+  fn due(&self) -> Option<CustomInstant> {
+    self.wake_at
+  }
+
+  fn run(&mut self, now: CustomInstant) {
+    if self.wake_at.is_some_and(|t| now >= t) {
+      self.wake_at = None;
+      self.fired = true;
+    }
+  }
+
+  fn end(&mut self, _now: CustomInstant, why: Self::End) -> Self::Ended {
+    let _ = why.0;
+    CustomEnded
+  }
+
+  fn is_owed(&self) -> bool {
+    self.received.len() < 6 || !self.peer_eof
+  }
+}
+
+#[test]
+fn custom_associated_types_and_virtual_time_jump_to_due() {
+  let target = Instant::from_secs(25);
+  let config = PipeConfig::new()
+    .with_max_write_room(16)
+    .with_delay(Duration::ZERO);
+  let mut client = CustomTypeMachine {
+    wake_at: Some(CustomInstant::from(target)),
+    fired: false,
+    sent: false,
+    received: Vec::new(),
+    peer_eof: false,
+  };
+  let mut server = EchoServer::new();
+
+  let report = PipeSim::run(99, &config, &mut client, &mut server).expect("custom types run");
+  assert_eq!(client.received, b"custom");
+  assert!(report.at() >= target);
+  assert!(
+    report
+      .trace()
+      .iter()
+      .any(|ev| { matches!(ev.kind(), TraceKind::TimeJump(j) if j.to() == target) })
+  );
+}
+
+struct SpinTimerMachine;
+
+impl Machine for SpinTimerMachine {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => Took::ready(octets.len()),
+      Input::Border | Input::End => Took::ready(0),
+    }
+  }
+
+  fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+    Left::idle(0)
+  }
+
+  fn due(&self) -> Option<Instant> {
+    Some(Instant::ZERO)
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+}
+
+#[test]
+fn step_limit_stops_non_terminating_machine() {
+  let config = PipeConfig::new().with_max_steps(25);
+  let mut a = SpinTimerMachine;
+  let mut b = EchoServer::new();
+
+  let err = PipeSim::run(1, &config, &mut a, &mut b).unwrap_err();
+  assert_eq!(err.kind(), SimErrorKind::StepLimitExceeded);
+  assert_eq!(err.steps(), 25);
+}
+
+// ── Second form: QUIC multi-stream (bidi + uni + limit + per-stream window + stop/reset) ───
+
+struct MultiStreamClient {
+  outgoing: BTreeMap<StreamId, VecDeque<u8>>,
+  received: BTreeMap<StreamId, Vec<u8>>,
+  expected: BTreeMap<StreamId, usize>,
+  actions: VecDeque<StreamAction>,
+  resets_seen: Vec<StreamSignal>,
+  stops_seen: Vec<StreamSignal>,
+}
+
+impl MultiStreamClient {
+  fn new(bidi: &[(StreamId, &[u8])], uni: &[(StreamId, &[u8])]) -> Self {
+    let mut outgoing = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    for &(id, data) in bidi {
+      outgoing.insert(id, VecDeque::from(data.to_vec()));
+      expected.insert(id, data.len());
+    }
+    for &(id, data) in uni {
+      outgoing.insert(id, VecDeque::from(data.to_vec()));
+    }
+    Self {
+      outgoing,
+      received: BTreeMap::new(),
+      expected,
+      actions: VecDeque::new(),
+      resets_seen: Vec::new(),
+      stops_seen: Vec::new(),
+    }
+  }
+}
+
+impl StreamMachine for MultiStreamClient {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, stream: StreamId, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self
+          .received
+          .entry(stream)
+          .or_default()
+          .extend_from_slice(octets);
+        Took::ready(octets.len())
+      }
+      Input::Border | Input::End => Took::ready(0),
+    }
+  }
+
+  fn output(&mut self, _now: Instant, stream: StreamId, room: &mut Self::Room<'_>) -> Self::Left {
+    let Some(queue) = self.outgoing.get_mut(&stream) else {
+      return Left::closed(0);
+    };
+    let mut written = 0;
+    while room.remaining() > 0 {
+      let Some(b) = queue.pop_front() else {
+        break;
+      };
+      written += room.write(&[b]);
+    }
+    if queue.is_empty() {
+      self.outgoing.remove(&stream);
+      Left::closed(written)
+    } else {
+      Left::more(written)
+    }
+  }
+
+  fn writable_streams(&self, out: &mut Vec<StreamId>) {
+    out.extend(self.outgoing.keys().copied());
+  }
+
+  fn poll_action(&mut self) -> Option<StreamAction> {
+    self.actions.pop_front()
+  }
+
+  fn on_reset(&mut self, _now: Instant, signal: StreamSignal) {
+    self.resets_seen.push(signal);
+    self.expected.remove(&signal.stream());
+  }
+
+  fn on_stop_sending(&mut self, _now: Instant, signal: StreamSignal) {
+    self.stops_seen.push(signal);
+    self.outgoing.remove(&signal.stream());
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.outgoing.is_empty()
+      || self
+        .expected
+        .iter()
+        .any(|(id, &want)| self.received.get(id).map_or(0, Vec::len) < want)
+  }
+}
+
+struct MultiStreamEchoServer {
+  outgoing: BTreeMap<StreamId, VecDeque<u8>>,
+  uni_received: BTreeMap<StreamId, Vec<u8>>,
+  fin_received: BTreeMap<StreamId, bool>,
+  actions: VecDeque<StreamAction>,
+  reset_stream_on_input: Option<(StreamId, u64)>,
+  pause_stream_until: Option<(StreamId, Instant)>,
+}
+
+impl MultiStreamEchoServer {
+  fn new() -> Self {
+    Self {
+      outgoing: BTreeMap::new(),
+      uni_received: BTreeMap::new(),
+      fin_received: BTreeMap::new(),
+      actions: VecDeque::new(),
+      reset_stream_on_input: None,
+      pause_stream_until: None,
+    }
+  }
+}
+
+impl StreamMachine for MultiStreamEchoServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, now: Instant, stream: StreamId, input: Input<'_>) -> Self::Took {
+    if let Some((paused_stream, until)) = self.pause_stream_until
+      && paused_stream == stream
+      && now < until
+    {
+      return Took::paused(0);
+    }
+
+    if let Some((target, code)) = self.reset_stream_on_input
+      && target == stream
+    {
+      self.reset_stream_on_input = None;
+      self
+        .actions
+        .push_back(StreamAction::StopSending(StreamSignal::new(stream, code)));
+      if stream.is_bidi() {
+        self
+          .actions
+          .push_back(StreamAction::Reset(StreamSignal::new(stream, code)));
+      }
+      return match input {
+        Input::Octets(octets) => Took::closed(octets.len()),
+        Input::Border | Input::End => Took::closed(0),
+      };
+    }
+
+    match input {
+      Input::Octets(octets) => {
+        if stream.is_uni() {
+          self
+            .uni_received
+            .entry(stream)
+            .or_default()
+            .extend_from_slice(octets);
+          return Took::ready(octets.len());
+        }
+        self
+          .outgoing
+          .entry(stream)
+          .or_default()
+          .extend(octets.iter().copied());
+        Took::ready(octets.len())
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        if stream.is_bidi() {
+          self.fin_received.insert(stream, true);
+        }
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, stream: StreamId, room: &mut Self::Room<'_>) -> Self::Left {
+    let fin_seen = self.fin_received.get(&stream).copied().unwrap_or(false);
+    let is_server_uni = stream.is_uni() && stream.initiator() == Side::Server;
+    let Some(queue) = self.outgoing.get_mut(&stream) else {
+      return if fin_seen || is_server_uni {
+        Left::closed(0)
+      } else {
+        Left::idle(0)
+      };
+    };
+
+    let mut written = 0;
+    while room.remaining() > 0 {
+      let Some(b) = queue.pop_front() else {
+        break;
+      };
+      written += room.write(&[b]);
+    }
+
+    if !queue.is_empty() {
+      Left::more(written)
+    } else if fin_seen || is_server_uni {
+      self.outgoing.remove(&stream);
+      Left::closed(written)
+    } else {
+      Left::idle(written)
+    }
+  }
+
+  fn writable_streams(&self, out: &mut Vec<StreamId>) {
+    for (&stream, queue) in &self.outgoing {
+      let is_server_uni = stream.is_uni() && stream.initiator() == Side::Server;
+      if !queue.is_empty()
+        || is_server_uni
+        || self.fin_received.get(&stream).copied().unwrap_or(false)
+      {
+        out.push(stream);
+      }
+    }
+    for (&stream, &fin) in &self.fin_received {
+      if fin && !self.outgoing.contains_key(&stream) {
+        out.push(stream);
+      }
+    }
+  }
+
+  fn poll_action(&mut self) -> Option<StreamAction> {
+    self.actions.pop_front()
+  }
+
+  fn due(&self) -> Option<Instant> {
+    self.pause_stream_until.map(|(_, until)| until)
+  }
+
+  fn run(&mut self, now: Instant) {
+    if let Some((_, until)) = self.pause_stream_until
+      && now >= until
+    {
+      self.pause_stream_until = None;
+    }
+  }
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    self.outgoing.values().any(|q| !q.is_empty())
+  }
+}
+
+#[test]
+fn multi_stream_supports_bidi_and_uni_streams_with_limit_stop_and_reset() {
+  let b0 = StreamId::client_bidi(0);
+  let b1 = StreamId::client_bidi(1);
+  let b2 = StreamId::client_bidi(2);
+  let u0 = StreamId::client_uni(0);
+  let su0 = StreamId::server_uni(0);
+
+  assert_eq!(b0.direction(), StreamDirection::Bidi);
+  assert_eq!(u0.direction(), StreamDirection::Uni);
+  assert_eq!(u0.initiator(), Side::Client);
+  assert!(u0.can_send(Side::Client));
+  assert!(!u0.can_send(Side::Server));
+  assert!(su0.can_send(Side::Server));
+  assert!(!su0.can_send(Side::Client));
+
+  let s0: Vec<u8> = (0..120).map(|i| i as u8).collect();
+  let s1: Vec<u8> = (0..80).map(|i| (i + 100) as u8).collect();
+  let s2: Vec<u8> = (0..60).map(|i| (255 - i) as u8).collect();
+  let su: Vec<u8> = b"one-way-topic-or-blob-payload".to_vec();
+  let srv_push: Vec<u8> = b"server-opened-one-way-stream".to_vec();
+
+  let config = StreamConfig::new()
+    .with_max_chunk(19)
+    .with_max_write_room(29)
+    .with_delay_range(Duration::from_micros(10), Duration::from_millis(5))
+    .with_slow_read_chance_pct(30)
+    .with_max_read_pause(Duration::from_millis(4))
+    .with_max_open_streams(Some(2));
+
+  // Determinism with bidi + client uni + server uni streams under a 2-stream limit.
+  let mut c1 = MultiStreamClient::new(&[(b0, &s0), (b1, &s1), (b2, &s2)], &[(u0, &su)]);
+  c1.expected.insert(su0, srv_push.len());
+  let mut srv1 = MultiStreamEchoServer::new();
+  srv1.outgoing.insert(su0, VecDeque::from(srv_push.clone()));
+  let r1 = StreamSim::run(123, &config, &mut c1, &mut srv1).expect("multi-stream run 1");
+
+  let mut c2 = MultiStreamClient::new(&[(b0, &s0), (b1, &s1), (b2, &s2)], &[(u0, &su)]);
+  c2.expected.insert(su0, srv_push.len());
+  let mut srv2 = MultiStreamEchoServer::new();
+  srv2.outgoing.insert(su0, VecDeque::from(srv_push.clone()));
+  let r2 = StreamSim::run(123, &config, &mut c2, &mut srv2).expect("multi-stream run 2");
+
+  assert_eq!(r1, r2);
+  assert_eq!(c1.received.get(&b0).unwrap(), &s0);
+  assert_eq!(c1.received.get(&b1).unwrap(), &s1);
+  assert_eq!(c1.received.get(&b2).unwrap(), &s2);
+  assert_eq!(c1.received.get(&su0).unwrap(), &srv_push);
+  assert_eq!(srv1.uni_received.get(&u0).unwrap(), &su);
+
+  // Stop + reset on b1 with a 64-bit QUIC code leaves b0, b2, and u0 intact.
+  let code64 = (1u64 << 40) + 77;
+  let mut c3 = MultiStreamClient::new(&[(b0, &s0), (b1, &s1), (b2, &s2)], &[(u0, &su)]);
+  let mut srv3 = MultiStreamEchoServer::new();
+  srv3.reset_stream_on_input = Some((b1, code64));
+  let r3 = StreamSim::run(55, &config, &mut c3, &mut srv3).expect("multi-stream reset run");
+
+  assert_eq!(c3.received.get(&b0).unwrap(), &s0);
+  assert_eq!(c3.received.get(&b2).unwrap(), &s2);
+  assert_eq!(srv3.uni_received.get(&u0).unwrap(), &su);
+  assert_eq!(c3.resets_seen, vec![StreamSignal::new(b1, code64)]);
+  assert_eq!(c3.stops_seen, vec![StreamSignal::new(b1, code64)]);
+  assert!(r3.trace().iter().any(|ev| {
+    matches!(ev.kind(), TraceKind::StreamReset(sig) if sig == StreamSignal::new(b1, code64))
+  }));
+}
+
+#[test]
+fn multi_stream_window_holds_back_sender_on_not_yet_without_blocking_other_streams() {
+  let b0 = StreamId::client_bidi(0);
+  let b1 = StreamId::client_bidi(1);
+  let s0: Vec<u8> = (0..256).map(|i| (i % 251) as u8).collect();
+  let s1: Vec<u8> = (0..64).map(|i| (255 - i) as u8).collect();
+  let unpause_at = Instant::from_millis(50);
+
+  let config = StreamConfig::new()
+    .with_max_chunk(16)
+    .with_max_write_room(32)
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_slow_read_chance_pct(0)
+    .with_stream_window(Some(32));
+  assert_eq!(config.stream_window(), Some(32));
+
+  let mut client = MultiStreamClient::new(&[(b0, &s0), (b1, &s1)], &[]);
+  let mut server = MultiStreamEchoServer::new();
+  server.pause_stream_until = Some((b0, unpause_at));
+
+  let report = StreamSim::run(21, &config, &mut client, &mut server).expect("windowed stream run");
+  assert_eq!(client.received.get(&b0).unwrap(), &s0);
+  assert_eq!(client.received.get(&b1).unwrap(), &s1);
+
+  // While server returned InputNeed::Paused ("not yet") on b0 before 50 ms, b0's 32-octet window
+  // held the client back to at most 32 octets, whereas b1 transferred all 64 octets freely.
+  let b0_sent_before_unpause: usize = report
+    .trace()
+    .iter()
+    .filter(|ev| ev.at() < unpause_at && ev.side() == Some(Side::Client))
+    .filter_map(|ev| match ev.kind() {
+      TraceKind::StreamOutput(o) if o.stream() == b0 => Some(o.octets()),
+      _ => None,
+    })
+    .sum();
+  let b1_recv_before_unpause: usize = report
+    .trace()
+    .iter()
+    .filter(|ev| ev.at() < unpause_at && ev.side() == Some(Side::Client))
+    .filter_map(|ev| match ev.kind() {
+      TraceKind::StreamInput(i) if i.stream() == b1 => Some(i.taken()),
+      _ => None,
+    })
+    .sum();
+  assert!(
+    b0_sent_before_unpause <= 32,
+    "paused stream b0 sent {b0_sent_before_unpause} > 32 window octets"
+  );
+  assert_eq!(
+    b1_recv_before_unpause,
+    s1.len(),
+    "sibling stream b1 must complete while b0 is backpressured"
+  );
+}
+
+#[test]
+fn multi_stream_independence_allows_stream_to_overtake_paused_stream() {
+  let b0 = StreamId::client_bidi(0);
+  let b1 = StreamId::client_bidi(1);
+  let s0 = vec![0x11; 64];
+  let s1 = vec![0x22; 16];
+  let config = StreamConfig::new()
+    .with_max_chunk(8)
+    .with_max_write_room(8)
+    .with_delay_range(Duration::from_millis(1), Duration::from_millis(5))
+    .with_slow_read_chance_pct(50)
+    .with_max_read_pause(Duration::from_millis(20));
+
+  let mut saw_interleaving = false;
+  for seed in 1u64..=15 {
+    let mut c = MultiStreamClient::new(&[(b0, &s0), (b1, &s1)], &[]);
+    let mut s = MultiStreamEchoServer::new();
+    let report = StreamSim::run(seed, &config, &mut c, &mut s).expect("interleaved run");
+    assert_eq!(c.received.get(&b0).unwrap(), &s0);
+    assert_eq!(c.received.get(&b1).unwrap(), &s1);
+
+    let first_b1 = report
+      .trace()
+      .iter()
+      .position(|ev| matches!(ev.kind(), TraceKind::StreamInput(t) if t.stream() == b1));
+    let last_b0 = report
+      .trace()
+      .iter()
+      .rposition(|ev| matches!(ev.kind(), TraceKind::StreamInput(t) if t.stream() == b0));
+    if let (Some(f1), Some(l0)) = (first_b1, last_b0)
+      && f1 < l0
+    {
+      saw_interleaving = true;
+      break;
+    }
+  }
+
+  assert!(
+    saw_interleaving,
+    "independent streams must progress concurrently without head-of-line blocking"
+  );
+}
+
+// ── Third form: WebSocket message-bordered simulator ───────────────────────────────────────
+
+struct MessageEchoClient {
+  to_send: VecDeque<Vec<u8>>,
+  current_in: Vec<u8>,
+  received: Vec<Vec<u8>>,
+  expected_count: usize,
+  peer_eof: bool,
+  ended: Option<EndReason>,
+}
+
+impl MessageEchoClient {
+  fn new(messages: Vec<Vec<u8>>) -> Self {
+    let expected_count = messages.len();
+    Self {
+      to_send: VecDeque::from(messages),
+      current_in: Vec::new(),
+      received: Vec::new(),
+      expected_count,
+      peer_eof: false,
+      ended: None,
+    }
+  }
+}
+
+impl Machine for MessageEchoClient {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        self.current_in.extend_from_slice(octets);
+        Took::ready(octets.len())
+      }
+      Input::Border => {
+        let msg = core::mem::take(&mut self.current_in);
+        self.received.push(msg);
+        Took::ready(0)
+      }
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    let Some(msg) = self.to_send.pop_front() else {
+      return Left::closed(0);
+    };
+    let n = room.write(&msg);
+    assert_eq!(n, msg.len());
+    if self.to_send.is_empty() {
+      Left::closed(n)
+    } else {
+      Left::more(n)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended = Some(why);
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    if matches!(self.ended, Some(EndReason::Broken)) {
+      return false;
+    }
+    self.received.len() < self.expected_count || !self.peer_eof
+  }
+}
+
+struct MessageEchoServer {
+  current_in: Vec<u8>,
+  pending: VecDeque<Vec<u8>>,
+  max_take_per_call: usize,
+  peer_eof: bool,
+  ended: Option<EndReason>,
+}
+
+impl MessageEchoServer {
+  fn new(max_take_per_call: usize) -> Self {
+    Self {
+      current_in: Vec::new(),
+      pending: VecDeque::new(),
+      max_take_per_call,
+      peer_eof: false,
+      ended: None,
+    }
+  }
+}
+
+impl Machine for MessageEchoServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        let take = octets.len().min(self.max_take_per_call);
+        self.current_in.extend_from_slice(&octets[..take]);
+        Took::ready(take)
+      }
+      Input::Border => {
+        let msg = core::mem::take(&mut self.current_in);
+        self.pending.push_back(msg);
+        Took::ready(0)
+      }
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    let Some(msg) = self.pending.pop_front() else {
+      return if self.peer_eof {
+        Left::closed(0)
+      } else {
+        Left::idle(0)
+      };
+    };
+    let n = room.write(&msg);
+    assert_eq!(n, msg.len());
+    if !self.pending.is_empty() {
+      Left::more(n)
+    } else if self.peer_eof {
+      Left::closed(n)
+    } else {
+      Left::idle(n)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended = Some(why);
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !matches!(self.ended, Some(EndReason::Broken)) && !self.pending.is_empty()
+  }
+}
+
+#[test]
+fn message_sim_preserves_exact_websocket_message_boundaries_with_border_events() {
+  let msgs = vec![b"first-message".to_vec(), vec![0x42; 512], b"last".to_vec()];
+  let config = MessageConfig::new()
+    .with_delay_range(Duration::from_micros(50), Duration::from_millis(2))
+    .with_slow_read_chance_pct(35)
+    .with_max_read_pause(Duration::from_millis(3));
+
+  // Server reads at most 64 octets per Input::Octets call, proving Input::Border is delivered
+  // strictly once per message after all octets of that message are consumed.
+  let mut c1 = MessageEchoClient::new(msgs.clone());
+  let mut s1 = MessageEchoServer::new(64);
+  let r1 = MessageSim::run(314, &config, &mut c1, &mut s1).expect("message sim 1");
+  assert_eq!(c1.received, msgs);
+  assert_eq!(c1.ended, Some(EndReason::Orderly));
+  assert_eq!(s1.ended, Some(EndReason::Orderly));
+
+  let client_borders = r1
+    .trace()
+    .iter()
+    .filter(|ev| ev.side() == Some(Side::Client) && ev.kind() == TraceKind::MessageBorder)
+    .count();
+  let server_borders = r1
+    .trace()
+    .iter()
+    .filter(|ev| ev.side() == Some(Side::Server) && ev.kind() == TraceKind::MessageBorder)
+    .count();
+  assert_eq!(client_borders, msgs.len());
+  assert_eq!(server_borders, msgs.len());
+
+  let mut c2 = MessageEchoClient::new(msgs.clone());
+  let mut s2 = MessageEchoServer::new(64);
+  let r2 = MessageSim::run(314, &config, &mut c2, &mut s2).expect("message sim 2");
+  assert_eq!(r1, r2);
+
+  // Breaking after 2 transmitted messages notifies both sides cleanly.
+  let break_cfg = config.with_break_after_messages(Some(2));
+  let mut c3 = MessageEchoClient::new(msgs);
+  let mut s3 = MessageEchoServer::new(usize::MAX);
+  let r3 = MessageSim::run(314, &break_cfg, &mut c3, &mut s3).expect("message break");
+  assert_eq!(c3.ended, Some(EndReason::Broken));
+  assert_eq!(s3.ended, Some(EndReason::Broken));
+  assert!(
+    r3.trace()
+      .iter()
+      .any(|ev| { matches!(ev.kind(), TraceKind::MessageBreak(b) if b.at_message() == 2) })
+  );
+}
+
+// ── Duration as Machine::Instant and Output-driven InputNeed::Paused recovery ───────────────
+
+struct DurationBackpressureServer {
+  pending: VecDeque<u8>,
+  max_pending: usize,
+  peer_eof: bool,
+  paused_count: usize,
+  last_seen: Duration,
+}
+
+impl DurationBackpressureServer {
+  fn new(max_pending: usize) -> Self {
+    Self {
+      pending: VecDeque::new(),
+      max_pending,
+      peer_eof: false,
+      paused_count: 0,
+      last_seen: Duration::ZERO,
+    }
+  }
+}
+
+impl Machine for DurationBackpressureServer {
+  type Instant = Duration;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, now: Duration, input: Input<'_>) -> Self::Took {
+    self.last_seen = now;
+    match input {
+      Input::Octets(octets) => {
+        if self.pending.len() >= self.max_pending {
+          self.paused_count += 1;
+          return Took::paused(0);
+        }
+        let room = self.max_pending - self.pending.len();
+        let take = octets.len().min(room);
+        self.pending.extend(octets[..take].iter().copied());
+        if self.pending.len() >= self.max_pending {
+          self.paused_count += 1;
+          Took::paused(take)
+        } else {
+          Took::ready(take)
+        }
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, now: Duration, room: &mut Self::Room<'_>) -> Self::Left {
+    self.last_seen = now;
+    let mut written = 0;
+    while room.remaining() > 0 {
+      let Some(b) = self.pending.pop_front() else {
+        break;
+      };
+      written += room.write(&[b]);
+    }
+    if !self.pending.is_empty() {
+      Left::more(written)
+    } else if self.peer_eof {
+      Left::closed(written)
+    } else {
+      Left::idle(written)
+    }
+  }
+
+  fn due(&self) -> Option<Duration> {
+    None
+  }
+
+  fn run(&mut self, _now: Duration) {}
+
+  fn end(&mut self, now: Duration, _why: Self::End) -> Self::Ended {
+    self.last_seen = now;
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.pending.is_empty()
+  }
+}
+
+#[test]
+fn pipe_output_clears_input_pause_and_accepts_duration_instant() {
+  let payload: Vec<u8> = (0u8..=255).cycle().take(512).collect();
+  let cfg = PipeConfig::new()
+    .with_max_chunk(32)
+    .with_max_write_room(16)
+    .with_delay_range(Duration::from_micros(10), Duration::from_micros(50))
+    .with_slow_read_chance_pct(0);
+
+  let mut client = EchoClient::new(payload.clone());
+  let mut server = DurationBackpressureServer::new(16);
+  let report = PipeSim::run(2026, &cfg, &mut client, &mut server).expect("output clears pause");
+
+  assert_eq!(client.received, payload);
+  assert!(
+    server.paused_count > 0,
+    "server should hit InputNeed::Paused and recover purely via output"
+  );
+  assert!(
+    report
+      .at()
+      .checked_duration_since(Instant::from(server.last_seen))
+      .is_some()
+  );
+  assert_eq!(
+    Instant::from_millis(5).checked_duration_since(Instant::from_millis(10)),
+    None
+  );
+}
+
+// ── Regression tests: break while stalled, InputNeed::Closed, Paused vs need-more ─────────
+
+struct FourByteReader {
+  received: Vec<u8>,
+  peer_eof: bool,
+  ended: Option<EndReason>,
+  pause_after_first: bool,
+  paused_once: bool,
+}
+
+impl FourByteReader {
+  fn new(pause_after_first: bool) -> Self {
+    Self {
+      received: Vec::new(),
+      peer_eof: false,
+      ended: None,
+      pause_after_first,
+      paused_once: false,
+    }
+  }
+}
+
+impl Machine for FourByteReader {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        if self.pause_after_first && !self.paused_once {
+          self.paused_once = true;
+          let n = octets.len().min(2);
+          self.received.extend_from_slice(&octets[..n]);
+          return Took::paused(n);
+        }
+        if octets.len() < 4 {
+          return Took::ready(0);
+        }
+        let take = (octets.len() / 4) * 4;
+        self.received.extend_from_slice(&octets[..take]);
+        Took::ready(take)
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+    if self.peer_eof {
+      Left::closed(0)
+    } else {
+      Left::idle(0)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended = Some(why);
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    false
+  }
+}
+
+#[test]
+fn break_fires_end_broken_when_partial_bytes_or_pause_remain() {
+  // 1) Pipe breaks mid-frame (6 octets sent, reader requires 4-octet frames -> 2 trailing octets).
+  let pipe_cfg = PipeConfig::new()
+    .with_max_chunk(8)
+    .with_max_write_room(8)
+    .with_delay_range(Duration::from_micros(10), Duration::from_micros(50))
+    .with_break_after_octets(Some(6));
+
+  let mut c1 = EchoClient::new(vec![0xab; 16]);
+  let mut s1 = FourByteReader::new(false);
+  let r1 = PipeSim::run(11, &pipe_cfg, &mut c1, &mut s1).expect("mid-frame pipe break");
+  assert_eq!(c1.ended_reason, Some(EndReason::Broken));
+  assert_eq!(s1.ended, Some(EndReason::Broken));
+  assert_eq!(s1.received.len(), 4);
+  assert!(
+    r1.trace()
+      .iter()
+      .any(|ev| matches!(ev.kind(), TraceKind::PipeBreak(b) if b.at_octet() == 6))
+  );
+
+  // 2) Pipe breaks while receiver is explicitly InputNeed::Paused with unread octets buffered.
+  let mut c2 = EchoClient::new(vec![0xcd; 16]);
+  let mut s2 = FourByteReader::new(true);
+  let r2 = PipeSim::run(12, &pipe_cfg, &mut c2, &mut s2).expect("paused pipe break");
+  assert_eq!(c2.ended_reason, Some(EndReason::Broken));
+  assert_eq!(s2.ended, Some(EndReason::Broken));
+  assert!(
+    r2.trace()
+      .iter()
+      .any(|ev| matches!(ev.kind(), TraceKind::PipeBreak(b) if b.at_octet() == 6))
+  );
+
+  // 3) MessageSim breaks while receiver is InputNeed::Paused with unread message octets.
+  let msg_cfg = MessageConfig::new()
+    .with_delay_range(Duration::from_micros(10), Duration::from_micros(50))
+    .with_break_after_messages(Some(1));
+  let mut c3 = MessageEchoClient::new(vec![b"abcdef".to_vec(), b"ghijkl".to_vec()]);
+  let mut s3 = FourByteReader::new(true);
+  let r3 = MessageSim::run(13, &msg_cfg, &mut c3, &mut s3).expect("paused message break");
+  assert_eq!(c3.ended, Some(EndReason::Broken));
+  assert_eq!(s3.ended, Some(EndReason::Broken));
+  assert!(
+    r3.trace()
+      .iter()
+      .any(|ev| matches!(ev.kind(), TraceKind::MessageBreak(b) if b.at_message() == 1))
+  );
+}
+
+struct RejectAndAwayServer {
+  rejected: bool,
+  away: Vec<u8>,
+  away_sent: usize,
+  ended: Option<EndReason>,
+}
+
+impl RejectAndAwayServer {
+  fn new(away: Vec<u8>) -> Self {
+    Self {
+      rejected: false,
+      away,
+      away_sent: 0,
+      ended: None,
+    }
+  }
+}
+
+impl Machine for RejectAndAwayServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(_) => {
+        self.rejected = true;
+        Took::closed(0)
+      }
+      Input::Border | Input::End => Took::closed(0),
+    }
+  }
+
+  fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    if !self.rejected {
+      return Left::idle(0);
+    }
+    if self.away_sent >= self.away.len() {
+      return Left::closed(0);
+    }
+    let n = room.write(&self.away[self.away_sent..]);
+    self.away_sent += n;
+    if self.away_sent >= self.away.len() {
+      Left::closed(n)
+    } else {
+      Left::more(n)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended = Some(why);
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    self.rejected && self.away_sent < self.away.len()
+  }
+}
+
+#[test]
+fn input_closed_allows_away_write_and_orderly_end_without_hang() {
+  let away = b"AWAY".to_vec();
+
+  // PipeSim: server returns Took::closed(0) while client still has octets, then writes AWAY.
+  let pipe_cfg = PipeConfig::new()
+    .with_max_chunk(8)
+    .with_max_write_room(8)
+    .with_delay_range(Duration::from_micros(50), Duration::from_millis(1));
+  let mut pc = EchoClient::new(vec![0x55; 64]);
+  pc.expected_len = away.len();
+  let mut ps = RejectAndAwayServer::new(away.clone());
+  PipeSim::run(21, &pipe_cfg, &mut pc, &mut ps).expect("pipe closed input with AWAY");
+  assert_eq!(pc.received, away);
+  assert_eq!(pc.ended_reason, Some(EndReason::Orderly));
+  assert_eq!(ps.ended, Some(EndReason::Orderly));
+
+  // MessageSim: same protocol-error AWAY sequence with unread messages remaining.
+  let msg_cfg =
+    MessageConfig::new().with_delay_range(Duration::from_micros(50), Duration::from_millis(1));
+  let mut mc = MessageEchoClient::new(vec![b"bad-1".to_vec(), b"bad-2".to_vec()]);
+  mc.expected_count = 1;
+  let mut ms = RejectAndAwayServer::new(away.clone());
+  MessageSim::run(22, &msg_cfg, &mut mc, &mut ms).expect("message closed input with AWAY");
+  assert_eq!(mc.received, vec![away]);
+  assert_eq!(mc.ended, Some(EndReason::Orderly));
+  assert_eq!(ms.ended, Some(EndReason::Orderly));
+}
+
+struct TimedPauseServer {
+  unpause_at: Instant,
+  paused: bool,
+  early_input_while_paused: bool,
+  received: Vec<u8>,
+  peer_eof: bool,
+  ended: Option<EndReason>,
+}
+
+impl TimedPauseServer {
+  fn new(unpause_at: Instant) -> Self {
+    Self {
+      unpause_at,
+      paused: false,
+      early_input_while_paused: false,
+      received: Vec::new(),
+      peer_eof: false,
+      ended: None,
+    }
+  }
+}
+
+impl Machine for TimedPauseServer {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, now: Instant, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        if self.paused && now < self.unpause_at {
+          self.early_input_while_paused = true;
+        }
+        if !self.paused && now < self.unpause_at {
+          self.paused = true;
+          self.received.extend_from_slice(octets);
+          return Took::paused(octets.len());
+        }
+        self.received.extend_from_slice(octets);
+        Took::ready(octets.len())
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.peer_eof = true;
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, _room: &mut Self::Room<'_>) -> Self::Left {
+    if self.peer_eof {
+      Left::closed(0)
+    } else {
+      Left::idle(0)
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    if self.paused {
+      Some(self.unpause_at)
+    } else {
+      None
+    }
+  }
+
+  fn run(&mut self, now: Instant) {
+    if now >= self.unpause_at {
+      self.paused = false;
+    }
+  }
+
+  fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
+    self.ended = Some(why);
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    !self.peer_eof
+  }
+}
+
+#[test]
+fn input_paused_not_woken_early_by_in_flight_delivery_under_delay() {
+  let unpause_at = Instant::from_millis(50);
+
+  // PipeSim with delay > 0: second chunk arrives while receiver is Paused; must wait until 50ms.
+  let pipe_cfg = PipeConfig::new()
+    .with_max_chunk(8)
+    .with_max_write_room(8)
+    .with_delay_range(Duration::from_millis(1), Duration::from_millis(5))
+    .with_slow_read_chance_pct(0);
+  let payload = vec![0x77; 48];
+  let mut pc = EchoClient::new(payload.clone());
+  pc.expected_len = 0;
+  let mut ps = TimedPauseServer::new(unpause_at);
+  PipeSim::run(31, &pipe_cfg, &mut pc, &mut ps).expect("pipe pause stays paused under delay");
+  assert!(!ps.early_input_while_paused);
+  assert_eq!(ps.received, payload);
+  assert_eq!(ps.ended, Some(EndReason::Orderly));
+
+  // MessageSim with delay > 0: later messages arriving must not wake a Paused receiver early.
+  let msg_cfg = MessageConfig::new()
+    .with_delay_range(Duration::from_millis(1), Duration::from_millis(5))
+    .with_slow_read_chance_pct(0);
+  let msgs = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
+  let mut mc = MessageEchoClient::new(msgs);
+  mc.expected_count = 0;
+  let mut ms = TimedPauseServer::new(unpause_at);
+  MessageSim::run(32, &msg_cfg, &mut mc, &mut ms).expect("message pause stays paused under delay");
+  assert!(!ms.early_input_while_paused);
+  assert_eq!(ms.received, b"onetwothree");
+  assert_eq!(ms.ended, Some(EndReason::Orderly));
+}
+
+struct MinFourStreamEcho {
+  pending: BTreeMap<StreamId, VecDeque<u8>>,
+  fin_in: BTreeMap<StreamId, bool>,
+}
+
+impl MinFourStreamEcho {
+  fn new() -> Self {
+    Self {
+      pending: BTreeMap::new(),
+      fin_in: BTreeMap::new(),
+    }
+  }
+}
+
+impl StreamMachine for MinFourStreamEcho {
+  type Instant = Instant;
+  type Took = Took;
+  type Room<'a> = Room<'a>;
+  type Left = Left;
+  type End = EndReason;
+  type Ended = Ended;
+
+  fn input(&mut self, _now: Instant, stream: StreamId, input: Input<'_>) -> Self::Took {
+    match input {
+      Input::Octets(octets) => {
+        if octets.len() < 4 {
+          return Took::ready(0);
+        }
+        let take = (octets.len() / 4) * 4;
+        self
+          .pending
+          .entry(stream)
+          .or_default()
+          .extend(octets[..take].iter().copied());
+        Took::ready(take)
+      }
+      Input::Border => Took::ready(0),
+      Input::End => {
+        self.fin_in.insert(stream, true);
+        Took::ready(0)
+      }
+    }
+  }
+
+  fn output(&mut self, _now: Instant, stream: StreamId, room: &mut Self::Room<'_>) -> Self::Left {
+    let buf = self.pending.entry(stream).or_default();
+    let mut written = 0;
+    while room.remaining() > 0 {
+      let Some(b) = buf.pop_front() else {
+        break;
+      };
+      written += room.write(&[b]);
+    }
+    if !buf.is_empty() {
+      Left::more(written)
+    } else if self.fin_in.get(&stream).copied().unwrap_or(false) {
+      Left::closed(written)
+    } else {
+      Left::idle(written)
+    }
+  }
+
+  fn writable_streams(&self, out: &mut Vec<StreamId>) {
+    for (&id, buf) in &self.pending {
+      if !buf.is_empty() || self.fin_in.get(&id).copied().unwrap_or(false) {
+        out.push(id);
+      }
+    }
+    for (&id, &done) in &self.fin_in {
+      if done && !self.pending.contains_key(&id) {
+        out.push(id);
+      }
+    }
+  }
+
+  fn due(&self) -> Option<Instant> {
+    None
+  }
+
+  fn run(&mut self, _now: Instant) {}
+
+  fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+    Ended::done()
+  }
+
+  fn is_owed(&self) -> bool {
+    self.pending.values().any(|b| !b.is_empty())
+  }
+}
+
+#[test]
+fn min_offer_needed_advances_past_truncated_ready_zero_in_pipe_and_streams() {
+  // PipeSim: server requires >= 4 octets per input call; client sends 32 octets in one write.
+  let pipe_cfg = PipeConfig::new()
+    .with_max_chunk(16)
+    .with_max_write_room(32)
+    .with_delay_range(Duration::ZERO, Duration::from_micros(50))
+    .with_slow_read_chance_pct(0);
+  let payload: Vec<u8> = (0u8..32).collect();
+
+  for seed in 0..50u64 {
+    let mut c = EchoClient::new(payload.clone());
+    c.expected_len = 0;
+    let mut s = FourByteReader::new(false);
+    PipeSim::run(seed, &pipe_cfg, &mut c, &mut s).expect("pipe advances past truncated ready(0)");
+    assert_eq!(s.received, payload);
+  }
+
+  // StreamSim: server requires >= 4 octets per input call; client sends 32 octets on bidi stream.
+  let stream_cfg = StreamConfig::new()
+    .with_max_chunk(16)
+    .with_max_write_room(32)
+    .with_delay_range(Duration::ZERO, Duration::from_micros(50))
+    .with_slow_read_chance_pct(0);
+  let s0 = StreamId::client_bidi(0);
+
+  for seed in 0..50u64 {
+    let mut c = MultiStreamClient::new(&[(s0, &payload)], &[]);
+    let mut s = MinFourStreamEcho::new();
+    StreamSim::run(seed, &stream_cfg, &mut c, &mut s)
+      .expect("stream advances past truncated ready(0)");
+    assert_eq!(c.received.get(&s0), Some(&payload));
+  }
+}
