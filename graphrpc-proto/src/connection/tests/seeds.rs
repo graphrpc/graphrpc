@@ -8,8 +8,8 @@ use std::{collections::VecDeque, vec, vec::Vec};
 
 use crate::{
   Budget, Client, ClientOptions, End, Ended, Ending, Event, Input, Left, Limits, Out, PipeKind,
-  Role, Server, ServerOptions, Then,
-  connection::{life::Next, marks::MARKS},
+  Role, Server, ServerOptions, Then, Took,
+  connection::{life::Next, marks::MARKS, owed::MOST_USELESS},
   frame::{Form, Header, Kind, Number, PIPE_PREFACE, Side},
   record::{AwayWords, Code, Failure},
 };
@@ -45,6 +45,12 @@ impl Rng {
     Duration::from_millis(self.below(most + 1))
   }
 }
+
+/// What was offered has to wait, all of it.
+const NOT_YET: Took = Took {
+  octets: 0,
+  then: Then::NotYet,
+};
 
 /// What lies on the pipe in one direction.
 enum Piece {
@@ -134,6 +140,53 @@ impl<R: Role> Peer<R> {
     }
   }
 
+  /// Offers the first of these octets, and leaves those that were not taken.
+  fn offer(&mut self, now: Duration, octets: &mut Vec<u8>, some: usize) {
+    let conn = &mut self.tried.conn;
+    let took = conn.input(now, Input::Octets(&mut octets[..some].to_vec()));
+    octets.drain(..took.octets);
+    match took.then {
+      Then::More => assert_eq!(took.octets, some),
+      Then::NotYet => {
+        // Whoever offers the rest again at once gets the same answer, and has changed nothing.
+        let before = conn.digest();
+        let again = conn.input(
+          now,
+          Input::Octets(&mut octets[..some - took.octets].to_vec()),
+        );
+        assert_eq!(again, NOT_YET);
+        assert_eq!(conn.digest(), before);
+      }
+      Then::Never => octets.clear(),
+    }
+    self.is_held = took.then == Then::NotYet;
+    self.look();
+  }
+
+  /// Offers once more what the machine has held back, and nothing behind it. If that still has to
+  /// wait, nothing has changed but the time.
+  fn offer_again(&mut self, now: Duration, octets: &mut Vec<u8>) {
+    let conn = &mut self.tried.conn;
+    conn.life.tick(now);
+    conn.settle();
+    let seen = conn.form.seen;
+    if seen == 0 || !conn.life.is_reading() {
+      return;
+    }
+
+    let before = conn.digest();
+    let took = conn.input(now, Input::Octets(&mut octets[..seen].to_vec()));
+    if took == NOT_YET {
+      assert_eq!(conn.digest(), before);
+    }
+    octets.drain(..took.octets);
+    self.is_held = took.then == Then::NotYet;
+    if took.then == Then::Never {
+      octets.clear();
+    }
+    self.look();
+  }
+
   /// Reads what has arrived, in any cut.
   fn read(&mut self, now: Duration, rng: &mut Rng, line: &mut Line) {
     while self.carrier != Carrier::Ended
@@ -152,23 +205,14 @@ impl<R: Role> Peer<R> {
           true
         }
         Piece::Octets(octets) => {
-          let some = match rng.below(4) {
-            0 => 1,
-            1 => rng.size(1, octets.len()),
-            _ => octets.len(),
-          };
-          let mut offered: Vec<u8> = octets.drain(..some).collect();
-          let took = self.tried.conn.input(now, Input::Octets(&mut offered));
-          self.look();
-          match took.then {
-            Then::More => assert_eq!(took.octets, some),
-            Then::NotYet => {
-              self.is_held = true;
-              for octet in offered.drain(took.octets..).rev() {
-                octets.insert(0, octet);
-              }
-            }
-            Then::Never => octets.clear(),
+          self.offer_again(now, octets);
+          if !octets.is_empty() {
+            let some = match rng.below(4) {
+              0 => 1,
+              1 => rng.size(1, octets.len()),
+              _ => octets.len(),
+            };
+            self.offer(now, octets, some);
           }
           octets.is_empty()
         }
@@ -325,10 +369,16 @@ fn run(seed: u64, is_watched: bool) -> Run {
     Refusing::new(budget.clone(), refuses)
   };
 
+  let mut quiet = |limits: Limits| Limits {
+    quiet: at([0, 5, 25, 25, 25, 25, 25, 25][rng.size(0, 7)]),
+    ..limits
+  };
+  let (of_client, of_server) = (quiet(Limits::CLIENT), quiet(Limits::SERVER));
+  let asks_often = of_client.quiet.min(of_server.quiet) == Duration::ZERO;
   let who = vec![b'w'; rng.size(0, 60)];
   let client = Peer::<Client>::new(
     ClientOptions {
-      limits: Limits::CLIENT,
+      limits: of_client,
       flavor: if rng.one_in(40) {
         &b"cbor/1"[..]
       } else {
@@ -343,7 +393,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
   );
   let server = Peer::<Server>::new(
     ServerOptions {
-      limits: Limits::SERVER,
+      limits: of_server,
       flavors: FLAVORS,
       schema: Some(SCHEMA),
       busy_after: rng.one_in(2).then_some(200),
@@ -374,7 +424,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
   let mut client_leaves = false;
   let mut server_leaves = false;
   // From then on somebody leaves soon.
-  let last = at(200);
+  let last = if asks_often { at(40) } else { at(200) };
   let mut was_compared = false;
   let mut compares_at = at(30);
   // Now and then a client goes before it has said anything, or its way is shut from the beginning.
@@ -566,9 +616,13 @@ fn run(seed: u64, is_watched: bool) -> Run {
     assert!(matches!(events.last(), Some(Event::Closed(_))));
     let hellos = events.iter().filter(|event| **event == Event::Hello);
     assert!(hellos.count() <= 1);
-    // Two machines never find that a rule is broken which nobody has broken.
+    // Two machines never find that a rule is broken which nobody has broken, and are never cut for
+    // the signs of life that they ask for.
     if !caller.has_broken_a_rule {
       assert!(!events.contains(&Event::Closed(Code::PROTOCOL)));
+    }
+    if !caller.has_wasted {
+      assert!(!events.contains(&Event::Closed(Code::FLOOD)));
     }
   }
   look_at(&frames(&up.said, Side::Client, kind), Side::Client);
@@ -612,6 +666,8 @@ struct Caller {
   /// How many numbers it has given to calls.
   calls: u64,
   has_broken_a_rule: bool,
+  /// Frames without a use.
+  has_wasted: bool,
 }
 
 impl Caller {
@@ -652,19 +708,25 @@ impl Caller {
       }
       // What is said for a call that is over: room, an item, a stop.
       12..18 if self.calls > 0 => {
+        self.has_wasted = true;
         octets.extend(self.frame(9, &hex("808008")));
         octets.extend(self.frame(4, &[]));
         octets.extend(self.frame(8, &[0]));
       }
       // `PING`s, one or many.
       18..24 => {
+        self.has_wasted = true;
         for _ in 0..rng.size(1, 40) {
           octets.extend(hex("0f0008 0900000000000000"));
         }
       }
       // Kinds that are passed over.
-      24..34 => octets.extend(hex("920703 010203 ff00 00")),
+      24..34 => {
+        self.has_wasted = true;
+        octets.extend(hex("920703 010203 ff00 00"));
+      }
       34 if rng.one_in(4) => {
+        self.has_wasted = true;
         for _ in 0..1_100 {
           octets.extend(hex("9200 00"));
         }
@@ -852,38 +914,74 @@ fn octets_from_a_seed() {
   }
 }
 
-/// What a server makes of these octets, in pieces of the lengths that `cut` says. Its program says
-/// yes, or nothing at all.
-fn told(
-  octets: &[u8],
-  says_yes: bool,
-  mut cut: impl FnMut(usize) -> usize,
-) -> (Vec<Event>, Vec<u8>, Left) {
-  let mut server = super::new_server();
-  let mut events = vec![];
-  let mut said = vec![];
+/// One moment at a server: what arrives, and how much room there is for its answer.
+struct Moment {
+  now: Duration,
+  octets: Vec<u8>,
+  room: usize,
+}
+
+/// These octets, spread over some time. Between two of them everybody may have been silent for long.
+fn spread(rng: &mut Rng, octets: &[u8]) -> Vec<Moment> {
+  let mut moments = vec![];
+  let mut now = Duration::ZERO;
   let mut rest = octets;
-  while !rest.is_empty() {
-    let took = server.offer(at(0), &rest[..cut(rest.len())]);
-    rest = &rest[took.octets..];
-    for event in server.events() {
-      if event == Event::Hello && says_yes {
-        server.conn.accept(at(0), None);
-      }
-      events.push(event);
-    }
-    if took.then != Then::More {
-      let more = server.says(at(0));
-      if more.is_empty() {
-        break;
-      }
-      said.extend(more);
-    }
+  while !rest.is_empty() || moments.len() < 3 {
+    let (octets, behind) = rest.split_at(rng.size(0, rest.len()));
+    rest = behind;
+    moments.push(Moment {
+      now,
+      octets: octets.to_vec(),
+      room: [0, 5, 11, 300, 40_000, 40_000][rng.size(0, 5)],
+    });
+    now += match rng.below(8) {
+      0 | 1 => at(18) + rng.millis(4_000),
+      2 => rng.millis(9_000),
+      _ => rng.millis(40),
+    };
   }
-  let (more, left) = server.says_until(at(0));
-  said.extend(more);
-  events.extend(server.events());
-  (events, said, left)
+  moments
+}
+
+/// What a server says and tells at one moment, how it goes on, and as long as it reads, all that it
+/// knows then.
+type Said = (Vec<u8>, Vec<Event>, Left, Option<u64>);
+
+/// What a server makes of what arrives, when it is offered in pieces of the lengths that `cut` says.
+/// Its program says yes, or nothing at all.
+///
+/// Whatever has arrived is offered at once: when a part of it has to wait, with more behind it.
+fn told(moments: &[Moment], says_yes: bool, mut cut: impl FnMut(usize) -> usize) -> Vec<Said> {
+  let mut server = super::new_server();
+  let mut lying = vec![];
+  let mut said = vec![];
+  for moment in moments {
+    let now = moment.now;
+    lying.extend(&moment.octets);
+    let mut offered = 0;
+    while offered < lying.len() {
+      offered += cut(lying.len() - offered);
+      let took = server.offer(now, &lying[..offered]);
+      lying.drain(..took.octets);
+      offered -= took.octets;
+      if took.then == Then::Never {
+        lying.clear();
+      }
+    }
+    if server.conn.due().is_some_and(|due| due <= now) {
+      server.run(now);
+    }
+
+    let events = server.events();
+    if says_yes && events.contains(&Event::Hello) {
+      server.conn.accept(now, None);
+    }
+    let (octets, left) = server.output(now, moment.room);
+    let reads = server.conn.life.is_reading();
+    let state = reads.then(|| server.conn.digest());
+    said.push((octets, events, left, state));
+  }
+  said
 }
 
 #[test]
@@ -893,23 +991,134 @@ fn the_same_in_every_cut() {
     let _seed = Seed(seed);
     let mut rng = Rng(seed);
     let octets = strange_octets(&mut rng);
+    let moments = spread(&mut rng, &octets);
     for says_yes in [true, false] {
-      let whole = told(&octets, says_yes, |rest| rest);
+      let whole = told(&moments, says_yes, |rest| rest);
       let most = rng.size(1, 40);
-      let cut = told(&octets, says_yes, |rest| rng.size(1, rest.min(most)));
-      assert_eq!(cut, whole);
+      let cut = told(&moments, says_yes, |rest| rng.size(1, rest.min(most)));
+      for (moment, (cut, whole)) in cut.iter().zip(&whole).enumerate() {
+        assert_eq!(cut, whole, "at moment {moment}");
+      }
 
       // Behind a gate that stays shut nothing is said but a refusal, in place of the `HELLO`.
-      let (events, said, _) = whole;
-      if !says_yes && !said.is_empty() {
-        let said = frames(&said, Side::Server, PipeKind::Octets);
-        assert_eq!(said, [(Kind::Away, 0)]);
-        assert!(matches!(events.last(), Some(Event::Closed(_))));
+      let said: Vec<u8> = whole.iter().flat_map(|said| said.0.clone()).collect();
+      if !says_yes && said.len() > PIPE_PREFACE.len() {
+        let kinds = frames(&said, Side::Server, PipeKind::Octets);
+        assert!(kinds.len() <= 1 && !kinds.iter().any(|frame| frame.0 != Kind::Away));
         refused += 1;
       }
     }
   }
   assert!(refused > 0 || seeds().count() < 2_000);
+}
+
+/// Two machines with nothing to say but signs of life, for an hour of their time, on a way that takes
+/// so long in each direction. Gives how many `PING`s each side has sent.
+fn an_hour(quiet: [Duration; 2], way: Duration) -> [usize; 2] {
+  let mut client = Tried::<Client>::new(
+    ClientOptions {
+      limits: Limits {
+        quiet: quiet[0],
+        ..Limits::CLIENT
+      },
+      ..super::client_options()
+    },
+    PipeKind::Octets,
+    super::plain(),
+  )
+  .unwrap();
+  let mut server = Tried::<Server>::new(
+    ServerOptions {
+      limits: Limits {
+        quiet: quiet[1],
+        ..Limits::SERVER
+      },
+      ..super::server_options()
+    },
+    PipeKind::Octets,
+    super::plain(),
+  )
+  .unwrap();
+
+  let (mut up, mut down) = (VecDeque::new(), VecDeque::new());
+  let (mut from_client, mut from_server) = (vec![], vec![]);
+  let mut now = Duration::ZERO;
+  for step in 0.. {
+    assert!(step < 100_000, "it does not get on");
+    while up.front().is_some_and(|(arrives, _)| *arrives <= now) {
+      let (_, octets): (_, Vec<u8>) = up.pop_front().unwrap();
+      server.hears(now, &octets);
+    }
+    while down.front().is_some_and(|(arrives, _)| *arrives <= now) {
+      let (_, octets): (_, Vec<u8>) = down.pop_front().unwrap();
+      client.hears(now, &octets);
+    }
+    client.run(now);
+    server.run(now);
+    for event in server.events() {
+      assert_eq!(event, Event::Hello);
+      server.conn.accept(now, None);
+    }
+    assert!(client.events().iter().all(|event| *event == Event::Hello));
+
+    let said = client.says(now);
+    if !said.is_empty() {
+      from_client.extend(&said);
+      up.push_back((now + way, said));
+    }
+    let said = server.says(now);
+    if !said.is_empty() {
+      from_server.extend(&said);
+      down.push_back((now + way, said));
+    }
+    // Nobody ever spends more than comes back.
+    for left in [
+      client.conn.life.patience_left(),
+      server.conn.life.patience_left(),
+    ] {
+      assert!(left >= MOST_USELESS - 1, "{left} at {now:?}");
+    }
+
+    let arrives = [&up, &down].map(|way| way.front().map(|(arrives, _)| *arrives));
+    let due = [client.conn.due(), server.conn.due()];
+    now = arrives
+      .into_iter()
+      .chain(due)
+      .flatten()
+      .min()
+      .unwrap()
+      .max(now);
+    if now > at(3_600) {
+      break;
+    }
+  }
+
+  [
+    frames(&from_client, Side::Client, PipeKind::Octets),
+    frames(&from_server, Side::Server, PipeKind::Octets),
+  ]
+  .map(|frames| frames.iter().filter(|frame| frame.0 == Kind::Ping).count())
+}
+
+#[test]
+fn an_hour_of_signs_of_life() {
+  // As often as anybody may ask, and as the defaults do it, on ways that are short and longer than
+  // the silence between two of them.
+  for millis in [0, 300, 700, 1_500, 4_000] {
+    let way = Duration::from_millis(millis);
+    for quiet in [[0, 0], [0, 25], [25, 0], [25, 25]] {
+      let pings = an_hour(quiet.map(at), way);
+      // Whoever is asked all the time has no silence of its own to end.
+      let least = match quiet {
+        [0, 0] => [360, 360],
+        [0, _] => [360, 0],
+        [_, 0] => [0, 360],
+        _ => [100, 100],
+      };
+      let are_enough = pings[0] >= least[0] && pings[1] >= least[1];
+      assert!(are_enough, "{pings:?} at {quiet:?} s, {way:?} away");
+    }
+  }
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::{vec, vec::Vec};
 
 use crate::{
   Budget, Client, ClientOptions, Connection, End, Ended, Ending, Event, Left, Limits, PipeKind,
-  Plain, Server, ServerOptions, Then, Took,
+  Plain, Role, Server, ServerOptions, Then, Took,
   connection::owed::{MOST_PONGS, MOST_REFUSALS, MOST_USELESS},
   frame::{Kind, MAX_BODY, MAX_MESSAGE_LEN, Messages, Number, Side},
   record::{AwayWords, Code, List},
@@ -99,6 +99,7 @@ fn limits_are_raised_to_the_least() {
     room_of_all: 65_535,
     item: 7,
     request: 0,
+    quiet: Duration::ZERO,
     ..Limits::SERVER
   };
   let mut server = Tried::<Server>::new(
@@ -115,6 +116,8 @@ fn limits_are_raised_to_the_least() {
   let least = "00677270 01002f 01 0a0767726f746f2f31 0a066a736f6e2f31 1010 18808004 20808004
                30808004 38808004 8204085d3a91c07be2f416";
   assert_eq!(server.says(at(0)), hex(least));
+  // Nobody asks more often than once a second.
+  assert_eq!(server.conn.due(), Some(at(1)));
 }
 
 /// What the program of a server hears and says, whatever the cuts: `octets` come in these pieces.
@@ -649,15 +652,221 @@ fn a_carrier_that_takes_nothing() {
   assert_eq!(server.output(at(30), 1).0, hex(PONG)[..1]);
   assert_eq!(server.conn.due(), Some(at(60)));
 
-  // An `AWAY` that cannot go does not hold the connection either. Its code stays.
+  // An `AWAY` that ends the connection does not hold it either. As long as no octet of it has gone it
+  // gives way: nobody was told why, and what ends the connection is the carrier. One that has begun
+  // keeps its code.
+  let end = Left::End(Ending::Abort);
+  let broken: fn(&mut Tried<Server>) = |server| {
+    let _ = server.offer(at(1), &[0x12]);
+  };
+  let refused: fn(&mut Tried<Server>) = |server| {
+    server.conn.away(at(1), at(60), Code::DONE, &words());
+  };
+  type Case = (
+    fn() -> Tried<Server>,
+    &'static str,
+    fn(&mut Tried<Server>),
+    Code,
+  );
+  let cases: [Case; 3] = [
+    (patient, "", broken, Code::PROTOCOL),
+    (new_server, "00677270", broken, Code::PROTOCOL),
+    (new_server, "00677270", refused, Code::DONE),
+  ];
+  for (make, front, ends, code) in cases {
+    let mut server = make();
+    ends(&mut server);
+    assert_eq!(server.output(at(1), 0), (vec![], Left::More));
+    assert_eq!(server.events(), []);
+    assert_eq!(server.conn.due(), Some(at(31)));
+    server.run(at(31));
+    assert_eq!(server.events(), [Event::Closed(Code::SILENT)]);
+    let said = [hex(front), away(Code::SILENT)].concat();
+    assert_eq!(server.output(at(31), 64), (said, end));
+
+    let mut server = make();
+    ends(&mut server);
+    assert_eq!(server.output(at(1), 1).1, Left::More);
+    server.run(at(31));
+    assert_eq!(server.events(), [Event::Closed(code)]);
+    let said = [hex(front), away(code)].concat();
+    assert_eq!(server.output(at(31), 64), (said[1..].to_vec(), end));
+  }
+
+  // Whoever leaves in order has not ended yet. So it is the carrier that ends it, also behind an
+  // `AWAY` that has begun.
   let mut server = patient();
-  let _ = server.offer(at(1), &[0]);
-  assert_eq!(server.output(at(1), 0), (vec![], Left::More));
-  assert_eq!(server.events(), []);
-  assert_eq!(server.conn.due(), Some(at(31)));
+  server.conn.away(at(1), at(60), Code::DONE, &words());
+  assert_eq!(server.output(at(1), 1), (vec![0x11], Left::More));
   server.run(at(31));
-  assert_eq!(server.output(at(31), 0), (vec![], Left::End(Ending::Abort)));
-  assert_eq!(server.events(), [Event::Closed(Code::PROTOCOL)]);
+  assert_eq!(server.events(), [Event::Closed(Code::SILENT)]);
+  let said = [&away(Code::DONE)[1..], &away(Code::SILENT)].concat();
+  assert_eq!(server.output(at(31), 64), (said, end));
+
+  // The call that says how it ends is the last one that writes, whatever room it had.
+  for room in [0, 1, 4, 5, 64] {
+    let mut server = patient();
+    server.hears(at(1), &hex(PING));
+    assert_eq!(server.output(at(1), 0).1, Left::More);
+    server.run(at(31));
+    let mut said = away(Code::SILENT);
+    said.truncate(room);
+    assert_eq!(server.output(at(31), room), (said, end));
+    for _ in 0..3 {
+      assert_eq!(server.output(at(31), 64), (vec![], end));
+    }
+  }
+}
+
+#[test]
+fn octets_that_are_offered_again() {
+  // As many refusals as can wait, and one call more. Its head is taken, and its body has to wait.
+  let held = || {
+    let calls = MOST_REFUSALS as u64 + 1;
+    let opens: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
+    let mut server = open_server();
+    let took = server.offer(at(0), &opens);
+    assert_eq!((opens.len() - took.octets, took.then), (6, Then::NotYet));
+    // The `PING` goes, and nothing behind it.
+    server.run(at(25));
+    assert_eq!(server.output(at(25), 11).0, hex(PING));
+    assert_eq!(server.conn.due(), Some(at(35)));
+    (server, opens[took.octets..].to_vec())
+  };
+  let nothing = Took {
+    octets: 0,
+    then: Then::NotYet,
+  };
+
+  // The same octets once more, or a part of them, are no sign of life.
+  let (mut server, body) = held();
+  for now in [at(25), at(30), at(35) - NANO] {
+    assert_eq!(server.offer(now, &body), nothing);
+    assert_eq!(server.offer(now, &body[..2]), nothing);
+    assert_eq!(server.offer(now, &[]), nothing);
+  }
+  assert_eq!(server.conn.due(), Some(at(35)));
+  server.run(at(35));
+  assert_eq!(
+    server.output(at(35), 64),
+    (away(Code::SILENT), Left::End(Ending::Abort))
+  );
+  has_ended(&mut server, at(35), Ending::Abort, Code::SILENT);
+
+  // One octet more is one, though it has to wait too.
+  let (mut server, body) = held();
+  let more = [&body[..], &[0x04]].concat();
+  assert_eq!(server.offer(at(30), &more), nothing);
+  assert_eq!(server.conn.due(), Some(at(50)));
+  // But not twice.
+  server.run(at(50));
+  let _ = server.output(at(50), 11);
+  assert_eq!(server.offer(at(51), &more), nothing);
+  assert_eq!(server.conn.due(), Some(at(60)));
+  // Nor is what was offered before and is taken later.
+  let _ = server.says(at(52));
+  server.hears(at(52), &more);
+  assert_eq!(server.conn.due(), Some(at(60)));
+  server.hears(at(53), &[0x02]);
+  assert_eq!(server.conn.due(), Some(at(77)));
+}
+
+#[test]
+fn a_ping_in_pieces() {
+  let left = |server: &Tried<Server>| server.conn.life.patience_left();
+  // Nothing has come for 26 s, though something has just gone.
+  let asked = || {
+    let mut server = open_server();
+    server.run(at(25));
+    assert_eq!(server.says(at(25)), hex(PING));
+    server
+  };
+
+  // What it ends is told by its first octet, however long the rest takes.
+  let ping = hex(PING);
+  for cut in 1..ping.len() {
+    for later in [at(26), at(30), at(49)] {
+      let mut server = asked();
+      server.hears(at(26), &ping[..cut]);
+      server.hears(later, &ping[cut..]);
+      assert_eq!(left(&server), MOST_USELESS, "cut at {cut}, on at {later:?}");
+      assert_eq!(server.says(later), hex(PONG));
+    }
+  }
+
+  // Behind another frame it ends no silence, whether the two come together or not.
+  let room = hex("090004 80808001");
+  let both = [&room[..], &ping[..]].concat();
+  for cut in 0..=both.len() {
+    let mut server = asked();
+    server.hears(at(26), &both[..cut]);
+    server.hears(at(26), &both[cut..]);
+    assert_eq!(left(&server), MOST_USELESS - 1, "cut at {cut}");
+  }
+
+  // Nor when a `PONG` had to wait as it began, though that goes before the rest of it comes.
+  for cut in 1..ping.len() {
+    let mut server = asked();
+    server.hears(at(26), &[&ping[..], &ping[..cut]].concat());
+    assert_eq!(server.says(at(26)), hex(PONG));
+    server.hears(at(26), &ping[cut..]);
+    assert_eq!(left(&server), MOST_USELESS - 1, "cut at {cut}");
+  }
+
+  // Nor when it came together with others and had to wait behind them for long.
+  let calls = MOST_REFUSALS as u64 + 1;
+  let mut octets: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
+  octets.extend(&ping);
+  let mut server = open_server();
+  let took = server.offer(at(0), &octets);
+  assert_eq!((octets.len() - took.octets, took.then), (17, Then::NotYet));
+  let _ = server.says(at(21));
+  server.hears(at(21), &octets[took.octets..]);
+  assert_eq!(left(&server), MOST_USELESS - 1);
+
+  // One whose head has to wait was never the first, and pays, though every `PONG` has gone when it
+  // goes on.
+  let mut server = asked();
+  let pings: Vec<u8> = (0..18).flat_map(|_| hex(PING)).collect();
+  let took = server.offer(at(26), &pings);
+  assert_eq!(took.then, Then::NotYet);
+  assert_eq!(left(&server), MOST_USELESS - 15);
+  assert_eq!(server.says(at(26)).len(), 16 * 11);
+  server.hears(at(26), &pings[took.octets..]);
+  assert_eq!(left(&server), MOST_USELESS - 17);
+}
+
+#[test]
+fn each_ping_has_one_answer() {
+  // The way there and back takes longer than the silence that calls for the next `PING`.
+  let numbered = |kind: u8, number: u8| [&[kind, 0, 8, number][..], &[0; 7]].concat();
+  let limits = Limits {
+    quiet: at(1),
+    ..Limits::SERVER
+  };
+  let options = ServerOptions {
+    limits,
+    ..server_options()
+  };
+  let mut server = open_server_with(options);
+  let left = |server: &Tried<Server>| server.conn.life.patience_left();
+  for number in 1..=3 {
+    let now = at(u64::from(number));
+    server.run(now);
+    assert_eq!(server.says(now), numbered(0x0f, number));
+    // Something comes, so that nobody waits for the answer.
+    server.hears(now, &hex("090004 80808001"));
+  }
+  for number in [1, 2, 3] {
+    server.hears(at(3), &numbered(0x10, number));
+  }
+  assert_eq!(left(&server), MOST_USELESS);
+
+  // No `PING` has two, and one that never went has none.
+  for (count, number) in [3, 1, 4, 0, 200].into_iter().enumerate() {
+    server.hears(at(3), &numbered(0x10, number));
+    assert_eq!(left(&server), MOST_USELESS - 1 - count as u32, "{number}");
+  }
 }
 
 #[test]
@@ -958,6 +1167,117 @@ fn a_full_ring() {
 }
 
 #[test]
+fn a_row_that_was_refused_waits_for_a_refusal_to_go() {
+  // The fourth asking is for the second step of the row, behind eight refusals.
+  let budget = Budget::new(usize::MAX);
+  let parts = Refusing::new(budget, Some(4));
+  let mut server =
+    Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts).unwrap();
+  let asked = |server: &Tried<Server, Refusing>| server.conn.life.own.parts().memory.asked;
+  server.hears(at(0), &hex(CLIENT_FIRST));
+  server.conn.accept(at(0), None);
+  let _ = server.says(at(0));
+  let opens: Vec<u8> = (1..=9).flat_map(|n| open(2 * n)).collect();
+  let took = server.offer(at(0), &opens);
+  assert_eq!((opens.len() - took.octets, took.then), (6, Then::NotYet));
+  assert_eq!(asked(&server), 4);
+
+  // There would be memory now, but nobody asks again, however often the ninth is offered.
+  let body = &opens[took.octets..];
+  for _ in 0..3 {
+    assert_eq!(server.output(at(0), 0), (vec![], Left::More));
+    let took = server.offer(at(0), body);
+    assert_eq!((took.octets, took.then), (0, Then::NotYet));
+  }
+  assert_eq!(asked(&server), 4);
+
+  // One goes, and the ninth has its place. The tenth asks for a new step.
+  assert_eq!(server.output(at(0), busy(2).len()).0, busy(2));
+  server.hears(at(0), body);
+  assert_eq!(asked(&server), 4);
+  server.hears(at(0), &open(20));
+  assert_eq!(asked(&server), 5);
+  let expected: Vec<u8> = (2..=10).flat_map(|n| busy(2 * n)).collect();
+  assert_eq!(server.says(at(0)), expected);
+}
+
+/// Whether this head alone ends the connection. Nothing of its body is there.
+fn is_broken_by<R: Role>(mut tried: Tried<R>, head: &[u8]) -> bool {
+  let took = tried.offer(at(0), head);
+  if took.then == Then::More {
+    assert_eq!(took.octets, head.len());
+    return false;
+  }
+  assert_eq!(tried.says(at(0)), away(Code::PROTOCOL));
+  true
+}
+
+#[test]
+fn a_length_that_cannot_be_right() {
+  let most = MAX_BODY as usize;
+  // The kind, the number that it stands with, and the shortest and the longest body it can have.
+  let from_a_client = [
+    ("OPEN", 0x02, 4, 2, most),
+    ("ITEM_PIECE", 0x03, 2, 1, most),
+    ("ITEM", 0x04, 2, 0, most),
+    ("ITEM_LAST", 0x05, 2, 0, most),
+    ("END", 0x06, 2, 0, most),
+    ("STOP", 0x08, 2, 1, 5),
+    ("ROOM", 0x09, 2, 1, 5),
+    ("ROOM of the connection", 0x09, 0, 1, 5),
+    ("PING", 0x0f, 0, 8, 8),
+    ("PONG", 0x10, 0, 8, 8),
+    ("AWAY", 0x11, 0, 2, most),
+    ("a kind that may be passed over", 0x92, 0, 0, most),
+  ];
+  let from_a_server = [
+    ("FAIL", 0x07, 2, 2, most),
+    ("EVENT_PIECE", 0x0a, 7, 1, most),
+    ("EVENT", 0x0b, 7, 0, most),
+    ("TOPIC", 0x0c, 7, 2, 15),
+    ("PING", 0x0f, 0, 8, 8),
+    ("AWAY", 0x11, 0, 2, most),
+  ];
+  let borders = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 100, most];
+  let head = |kind: u8, number: u8, length: usize| {
+    let mut head = vec![kind, number];
+    head.extend(varint(length as u64));
+    head
+  };
+  for length in borders {
+    for (what, kind, number, least, longest) in from_a_client {
+      let mut server = open_server();
+      server.hears(at(0), &hex(OPEN_2));
+      let _ = server.says(at(0));
+      // No record is one octet, and `END` has nothing else.
+      let is_right = (least..=longest).contains(&length) && (what, length) != ("END", 1);
+      let is_broken = is_broken_by(server, &head(kind, number, length));
+      assert_eq!(is_broken, !is_right, "{what} of {length}");
+    }
+    for (what, kind, number, least, longest) in from_a_server {
+      let mut client = open_client();
+      client.conn.life.has_opened(Number::new(2).unwrap());
+      let is_right = (least..=longest).contains(&length);
+      let is_broken = is_broken_by(client, &head(kind, number, length));
+      assert_eq!(is_broken, !is_right, "{what} of {length}");
+    }
+  }
+
+  // The first frame of all, on either side.
+  for (length, is_right) in [(0, false), (1, true), (most, true)] {
+    let mut server = new_server();
+    let mut first = hex("00677270");
+    first.extend(head(0x01, 0, length));
+    let took = server.offer(at(0), &first);
+    assert_eq!(took.then == Then::More, is_right, "HELLO of {length}");
+    let mut client = new_client();
+    let _ = client.says(at(0));
+    let took = client.offer(at(0), &first);
+    assert_eq!(took.then == Then::More, is_right, "HELLO of {length}");
+  }
+}
+
+#[test]
 fn words_that_are_not_built() {
   let refused = [
     ("a chain", "020204 5a02080d", "070206 080710013 00b"),
@@ -1071,6 +1391,31 @@ fn leaving_in_order() {
   server.run(at(20));
   assert_eq!(server.says_until(at(20)), (hex("0100000000000000"), end));
   has_ended(&mut server, at(20), Ending::Linger, Code::DONE);
+
+  // An `OPEN` that had begun before is dropped as well, on every path: with a body that comes whole,
+  // or in pieces, or in pieces for which there is no memory.
+  let mut body = hex("0804 321d");
+  body.extend([b'f'; 29]);
+  for (pieces, refuses) in [(33, None), (1, None), (1, Some(4))] {
+    let budget = Budget::new(usize::MAX);
+    let parts = Refusing::new(budget, refuses);
+    let mut server =
+      Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts).unwrap();
+    server.hears(at(0), &hex(CLIENT_FIRST));
+    server.conn.accept(at(0), None);
+    let _ = server.says(at(0));
+    server.hears(at(0), &hex("020221"));
+    server.conn.away(at(0), at(60), Code::DONE, &words());
+    assert_eq!(server.output(at(0), 0), (vec![], Left::More));
+    for piece in body.chunks(pieces) {
+      server.hears(at(0), piece);
+    }
+    // The fourth asking is the one for its body.
+    let asked = server.conn.life.own.parts().memory.asked;
+    assert_eq!(asked, if pieces == 1 { 4 } else { 3 });
+    let expected = (away(Code::DONE), Left::End(Ending::Linger));
+    assert_eq!(server.says_until(at(0)), expected);
+  }
 
   // A server that had said yes and could not write a single octet: the farewell alone goes, in place
   // of the `HELLO`. A client goes without a word.
@@ -1534,6 +1879,17 @@ fn it_can_be_dropped_at_any_step() {
     drop(server);
     assert_eq!(budget.taken(), 0);
   }
+}
+
+#[test]
+fn options_print_no_credentials() {
+  let options = ClientOptions {
+    who: Some(&[201, 202, 203]),
+    ..client_options()
+  };
+  let text = std::format!("{options:?}");
+  assert!(text.contains("who: Some("), "{text}");
+  assert!(!text.contains("201") && !text.contains("203"), "{text}");
 }
 
 #[cfg(feature = "std")]
