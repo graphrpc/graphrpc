@@ -10,8 +10,8 @@ use crate::{
   Side, SimError, SimErrorKind, SimReport, SweepSummary, TimeJumpTrace, Took, TraceEvent,
   TraceKind,
   rules::{
-    DoneActivity, Obligations, alloc_scratch, check_machines, compare_runs, draw_program_action,
-    guard_done, owed_reason, random_duration,
+    Obligations, PeerHold, alloc_scratch, check_machines, compare_runs, draw_program_action,
+    left_still_produces, owed_reason, random_duration, reject_post_done_output,
   },
 };
 
@@ -119,8 +119,6 @@ struct MessageDirection {
   read_paused_until: Option<Instant>,
   sender_closed: bool,
   eof_delivered: bool,
-  receiver_paused: bool,
-  receiver_need_more: bool,
   receiver_closed: bool,
 }
 
@@ -134,8 +132,6 @@ impl MessageDirection {
       read_paused_until: None,
       sender_closed: false,
       eof_delivered: false,
-      receiver_paused: false,
-      receiver_need_more: false,
       receiver_closed: false,
     }
   }
@@ -176,28 +172,28 @@ impl MessageDirection {
     }
   }
 
-  fn can_deliver_border(&self, now: Instant) -> bool {
+  fn can_deliver_border(&self, now: Instant, hold: &PeerHold) -> bool {
     self.border_pending
-      && !self.receiver_paused
-      && !self.receiver_need_more
+      && !hold.input_paused
+      && !hold.need_more
       && !self.receiver_closed
       && self.read_paused_until.is_none_or(|until| until <= now)
   }
 
-  fn can_read_message(&self, now: Instant) -> bool {
+  fn can_read_message(&self, now: Instant, hold: &PeerHold) -> bool {
     !self.border_pending
       && !self.ready.is_empty()
-      && !self.receiver_paused
-      && !self.receiver_need_more
+      && !hold.input_paused
+      && !hold.need_more
       && !self.receiver_closed
       && self.read_paused_until.is_none_or(|until| until <= now)
   }
 
-  fn can_deliver_eof(&self, now: Instant) -> bool {
+  fn can_deliver_eof(&self, now: Instant, hold: &PeerHold) -> bool {
     !self.border_pending
       && self.sender_closed
       && !self.eof_delivered
-      && !self.receiver_paused
+      && !hold.input_paused
       && !self.receiver_closed
       && self.in_flight.is_empty()
       && self.ready.is_empty()
@@ -224,8 +220,8 @@ impl MessageDirection {
     self.sender_closed && !self.eof_delivered && !self.receiver_closed
   }
 
-  fn is_paused_blocking(&self) -> bool {
-    self.receiver_paused && !self.eof_delivered && !self.receiver_closed
+  fn is_paused_blocking(&self, hold: &PeerHold) -> bool {
+    hold.input_paused && !self.eof_delivered && !self.receiver_closed
   }
 
   fn drop_in_flight(&mut self) {
@@ -233,7 +229,7 @@ impl MessageDirection {
     self.read_paused_until = None;
   }
 
-  fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+  fn next_wakeup(&self, now: Instant, hold: &PeerHold) -> Option<Instant> {
     if self.receiver_closed {
       return None;
     }
@@ -251,8 +247,8 @@ impl MessageDirection {
       && (self.border_pending
         || !self.ready.is_empty()
         || (self.sender_closed && !self.eof_delivered))
-      && !self.receiver_paused
-      && !self.receiver_need_more
+      && !hold.input_paused
+      && !hold.need_more
     {
       best = Some(match best {
         Some(prev) => prev.min(until),
@@ -267,7 +263,6 @@ impl MessageDirection {
     self.in_flight.clear();
     self.ready.clear();
     self.border_pending = false;
-    self.receiver_need_more = false;
     self.read_paused_until = None;
   }
 }
@@ -389,14 +384,12 @@ impl MessageSim {
     let mut c2s = MessageDirection::new();
     let mut s2c = MessageDirection::new();
 
-    let mut client_output_idle = false;
-    let mut server_output_idle = false;
+    let mut client_hold = PeerHold::default();
+    let mut server_hold = PeerHold::default();
     let mut client_end_done = false;
     let mut server_end_done = false;
     let mut client_end_pending = false;
     let mut server_end_pending = false;
-    let mut client_end_retry_ready = false;
-    let mut server_end_retry_ready = false;
     let mut client_prog_paused_until: Option<Instant> = None;
     let mut server_prog_paused_until: Option<Instant> = None;
 
@@ -460,35 +453,6 @@ impl MessageSim {
         ));
       }
 
-      // Rule 2: once a peer has returned `EndStatus::Done`, it is asked nothing and may do
-      // nothing further.
-      guard_done(
-        client_end_done,
-        Side::Client,
-        DoneActivity {
-          has_due: client.due().is_some(),
-          can_program_step: client.can_program_step(),
-          ..DoneActivity::default()
-        },
-        seed,
-        now,
-        steps,
-        &trace,
-      )?;
-      guard_done(
-        server_end_done,
-        Side::Server,
-        DoneActivity {
-          has_due: server.due().is_some(),
-          can_program_step: server.can_program_step(),
-          ..DoneActivity::default()
-        },
-        seed,
-        now,
-        steps,
-        &trace,
-      )?;
-
       actions.clear();
 
       if !client_end_done && client.due().is_some_and(|t| t.into() <= now) {
@@ -507,7 +471,7 @@ impl MessageSim {
         && !client_end_done
         && break_armed_at.is_none()
         && !c2s.sender_closed
-        && !client_output_idle
+        && !client_hold.output_idle
       {
         actions.push(MsgAction::Output(Side::Client));
       }
@@ -515,24 +479,24 @@ impl MessageSim {
         && !server_end_done
         && break_armed_at.is_none()
         && !s2c.sender_closed
-        && !server_output_idle
+        && !server_hold.output_idle
       {
         actions.push(MsgAction::Output(Side::Server));
       }
 
-      if !client_end_done && s2c.can_deliver_border(now) {
+      if !client_end_done && s2c.can_deliver_border(now, &client_hold) {
         actions.push(MsgAction::Border(Side::Client));
-      } else if !client_end_done && s2c.can_read_message(now) {
+      } else if !client_end_done && s2c.can_read_message(now, &client_hold) {
         actions.push(MsgAction::Input(Side::Client));
-      } else if !broken && !client_end_done && s2c.can_deliver_eof(now) {
+      } else if !broken && !client_end_done && s2c.can_deliver_eof(now, &client_hold) {
         actions.push(MsgAction::HalfClose(Side::Client));
       }
 
-      if !server_end_done && c2s.can_deliver_border(now) {
+      if !server_end_done && c2s.can_deliver_border(now, &server_hold) {
         actions.push(MsgAction::Border(Side::Server));
-      } else if !server_end_done && c2s.can_read_message(now) {
+      } else if !server_end_done && c2s.can_read_message(now, &server_hold) {
         actions.push(MsgAction::Input(Side::Server));
-      } else if !broken && !server_end_done && c2s.can_deliver_eof(now) {
+      } else if !broken && !server_end_done && c2s.can_deliver_eof(now, &server_hold) {
         actions.push(MsgAction::HalfClose(Side::Server));
       }
 
@@ -546,16 +510,16 @@ impl MessageSim {
 
       if let Some(reason) = end_reason {
         if !client_end_done
-          && !s2c.can_deliver_border(now)
-          && !s2c.can_read_message(now)
-          && (!client_end_pending || client_end_retry_ready)
+          && !s2c.can_deliver_border(now, &client_hold)
+          && !s2c.can_read_message(now, &client_hold)
+          && (!client_end_pending || client_hold.end_retry_ready)
         {
           actions.push(MsgAction::End(Side::Client, reason));
         }
         if !server_end_done
-          && !c2s.can_deliver_border(now)
-          && !c2s.can_read_message(now)
-          && (!server_end_pending || server_end_retry_ready)
+          && !c2s.can_deliver_border(now, &server_hold)
+          && !c2s.can_read_message(now, &server_hold)
+          && (!server_end_pending || server_hold.end_retry_ready)
         {
           actions.push(MsgAction::End(Side::Server, reason));
         }
@@ -573,10 +537,10 @@ impl MessageSim {
         };
 
         if !broken {
-          if !server_end_done && let Some(t) = c2s.next_wakeup(now) {
+          if !server_end_done && let Some(t) = c2s.next_wakeup(now, &server_hold) {
             consider(t);
           }
-          if !client_end_done && let Some(t) = s2c.next_wakeup(now) {
+          if !client_end_done && let Some(t) = s2c.next_wakeup(now, &client_hold) {
             consider(t);
           }
         }
@@ -616,7 +580,22 @@ impl MessageSim {
             TraceKind::TimeJump(TimeJumpTrace::new(now, target)),
           ));
           now = target;
-          check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+          check_machines(
+            if client_end_done {
+              Ok(())
+            } else {
+              client.check()
+            },
+            if server_end_done {
+              Ok(())
+            } else {
+              server.check()
+            },
+            seed,
+            now,
+            steps,
+            &trace,
+          )?;
           continue;
         }
 
@@ -643,9 +622,9 @@ impl MessageSim {
           server_end_done,
           client_end_pending,
           server_end_pending,
-          client_paused: s2c.is_paused_blocking()
+          client_paused: s2c.is_paused_blocking(&client_hold)
             && (!broken || s2c.has_ready() || s2c.has_border()),
-          server_paused: c2s.is_paused_blocking()
+          server_paused: c2s.is_paused_blocking(&server_hold)
             && (!broken || c2s.has_ready() || c2s.has_border()),
           octets_in_flight: !broken && (c2s.has_in_flight() || s2c.has_in_flight()),
           octets_ready: c2s.has_ready() || s2c.has_ready(),
@@ -665,6 +644,32 @@ impl MessageSim {
             trace,
           ));
         }
+
+        // Once, at the end, check whether either finished peer still produces output.
+        let client_left: Left = {
+          let mut room = C::Room::from(&mut room_buf[..max_msg_cap]);
+          client.output(C::Instant::from(now), &mut room).into()
+        };
+        reject_post_done_output(
+          Side::Client,
+          left_still_produces(client_left),
+          seed,
+          now,
+          steps,
+          &trace,
+        )?;
+        let server_left: Left = {
+          let mut room = S::Room::from(&mut room_buf[..max_msg_cap]);
+          server.output(S::Instant::from(now), &mut room).into()
+        };
+        reject_post_done_output(
+          Side::Server,
+          left_still_produces(server_left),
+          seed,
+          now,
+          steps,
+          &trace,
+        )?;
 
         return Ok(
           SimReport::new(now, steps, client_octets, server_octets, trace).with_observations(
@@ -691,33 +696,18 @@ impl MessageSim {
       match actions[idx] {
         MsgAction::Run(Side::Client) => {
           client.run(C::Instant::from(now));
-          client_output_idle = false;
-          s2c.receiver_paused = false;
-          s2c.receiver_need_more = false;
-          if client_end_pending {
-            client_end_retry_ready = true;
-          }
+          client_hold.on_machine_call(client_end_pending);
           trace.push(TraceEvent::new(now, Some(Side::Client), TraceKind::Run));
         }
         MsgAction::Run(Side::Server) => {
           server.run(S::Instant::from(now));
-          server_output_idle = false;
-          c2s.receiver_paused = false;
-          c2s.receiver_need_more = false;
-          if server_end_pending {
-            server_end_retry_ready = true;
-          }
+          server_hold.on_machine_call(server_end_pending);
           trace.push(TraceEvent::new(now, Some(Side::Server), TraceKind::Run));
         }
         MsgAction::Program(Side::Client) => {
           let action = draw_program_action(&mut rng);
           client.program_step(C::Instant::from(now), action);
-          client_output_idle = false;
-          s2c.receiver_paused = false;
-          s2c.receiver_need_more = false;
-          if client_end_pending {
-            client_end_retry_ready = true;
-          }
+          client_hold.on_machine_call(client_end_pending);
           if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
             let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
             client_prog_paused_until = Some(now.saturating_add(pause));
@@ -731,12 +721,7 @@ impl MessageSim {
         MsgAction::Program(Side::Server) => {
           let action = draw_program_action(&mut rng);
           server.program_step(S::Instant::from(now), action);
-          server_output_idle = false;
-          c2s.receiver_paused = false;
-          c2s.receiver_need_more = false;
-          if server_end_pending {
-            server_end_retry_ready = true;
-          }
+          server_hold.on_machine_call(server_end_pending);
           if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
             let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
             server_prog_paused_until = Some(now.saturating_add(pause));
@@ -768,8 +753,6 @@ impl MessageSim {
           if sent > 0 {
             client_octets += sent as u64;
             total_messages += 1;
-            s2c.receiver_paused = false;
-            s2c.receiver_need_more = false;
             let deliver_at = now.saturating_add(random_duration(
               &mut rng,
               config.min_delay,
@@ -780,12 +763,15 @@ impl MessageSim {
               break_armed_at = Some(total_messages);
             }
           }
+          if sent > 0 || !matches!(left.need(), OutputNeed::Idle) {
+            client_hold.on_machine_call(client_end_pending);
+          }
           match left.need() {
             OutputNeed::More => {}
-            OutputNeed::Idle => client_output_idle = true,
+            OutputNeed::Idle => client_hold.output_idle = true,
             OutputNeed::Closed => {
               c2s.sender_closed = true;
-              client_output_idle = true;
+              client_hold.output_idle = true;
             }
           }
           trace.push(TraceEvent::new(
@@ -815,8 +801,6 @@ impl MessageSim {
           if sent > 0 {
             server_octets += sent as u64;
             total_messages += 1;
-            c2s.receiver_paused = false;
-            c2s.receiver_need_more = false;
             let deliver_at = now.saturating_add(random_duration(
               &mut rng,
               config.min_delay,
@@ -827,12 +811,15 @@ impl MessageSim {
               break_armed_at = Some(total_messages);
             }
           }
+          if sent > 0 || !matches!(left.need(), OutputNeed::Idle) {
+            server_hold.on_machine_call(server_end_pending);
+          }
           match left.need() {
             OutputNeed::More => {}
-            OutputNeed::Idle => server_output_idle = true,
+            OutputNeed::Idle => server_hold.output_idle = true,
             OutputNeed::Closed => {
               s2c.sender_closed = true;
-              server_output_idle = true;
+              server_hold.output_idle = true;
             }
           }
           trace.push(TraceEvent::new(
@@ -857,27 +844,22 @@ impl MessageSim {
               trace,
             ));
           }
+          client_hold.on_machine_call(client_end_pending);
           if took.taken() == msg_len {
             s2c.border_pending = true;
-            client_output_idle = false;
-            s2c.receiver_need_more = false;
           } else {
             msg.drain(..took.taken());
             s2c.ready.push_front(msg);
-            if took.taken() > 0 {
-              client_output_idle = false;
-              s2c.receiver_need_more = false;
-            } else if matches!(took.need(), InputNeed::Ready) {
-              s2c.receiver_need_more = true;
+            if took.taken() == 0 && matches!(took.need(), InputNeed::Ready) {
+              client_hold.need_more = true;
             }
           }
           match took.need() {
             InputNeed::Ready => {}
-            InputNeed::Paused => s2c.receiver_paused = true,
+            InputNeed::Paused => client_hold.input_paused = true,
             InputNeed::Closed => {
               s2c.receiver_closed = true;
               s2c.clear();
-              client_output_idle = false;
             }
           }
           trace.push(TraceEvent::new(
@@ -902,27 +884,22 @@ impl MessageSim {
               trace,
             ));
           }
+          server_hold.on_machine_call(server_end_pending);
           if took.taken() == msg_len {
             c2s.border_pending = true;
-            server_output_idle = false;
-            c2s.receiver_need_more = false;
           } else {
             msg.drain(..took.taken());
             c2s.ready.push_front(msg);
-            if took.taken() > 0 {
-              server_output_idle = false;
-              c2s.receiver_need_more = false;
-            } else if matches!(took.need(), InputNeed::Ready) {
-              c2s.receiver_need_more = true;
+            if took.taken() == 0 && matches!(took.need(), InputNeed::Ready) {
+              server_hold.need_more = true;
             }
           }
           match took.need() {
             InputNeed::Ready => {}
-            InputNeed::Paused => c2s.receiver_paused = true,
+            InputNeed::Paused => server_hold.input_paused = true,
             InputNeed::Closed => {
               c2s.receiver_closed = true;
               c2s.clear();
-              server_output_idle = false;
             }
           }
           trace.push(TraceEvent::new(
@@ -944,10 +921,10 @@ impl MessageSim {
             ));
           }
           s2c.border_pending = false;
-          client_output_idle = false;
+          client_hold.on_machine_call(client_end_pending);
           match took.need() {
             InputNeed::Ready => {}
-            InputNeed::Paused => s2c.receiver_paused = true,
+            InputNeed::Paused => client_hold.input_paused = true,
             InputNeed::Closed => {
               s2c.receiver_closed = true;
               s2c.clear();
@@ -986,10 +963,10 @@ impl MessageSim {
             ));
           }
           c2s.border_pending = false;
-          server_output_idle = false;
+          server_hold.on_machine_call(server_end_pending);
           match took.need() {
             InputNeed::Ready => {}
-            InputNeed::Paused => c2s.receiver_paused = true,
+            InputNeed::Paused => server_hold.input_paused = true,
             InputNeed::Closed => {
               c2s.receiver_closed = true;
               c2s.clear();
@@ -1028,7 +1005,7 @@ impl MessageSim {
             ));
           }
           s2c.eof_delivered = true;
-          client_output_idle = false;
+          client_hold.on_machine_call(client_end_pending);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
@@ -1048,7 +1025,7 @@ impl MessageSim {
             ));
           }
           c2s.eof_delivered = true;
-          server_output_idle = false;
+          server_hold.on_machine_call(server_end_pending);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
@@ -1059,49 +1036,66 @@ impl MessageSim {
           let ended = client
             .end(C::Instant::from(now), C::End::from(reason))
             .into();
+          client_hold.on_machine_call(false);
           match ended.status() {
             EndStatus::Done => {
               client_end_done = true;
               client_end_pending = false;
-              client_end_retry_ready = false;
+              client_hold.end_retry_ready = false;
             }
             EndStatus::Pending => {
               client_end_pending = true;
-              client_end_retry_ready = false;
+              client_hold.end_retry_ready = false;
             }
           }
-          client_output_idle = false;
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
             TraceKind::End(EndTrace::new(reason, ended.status())),
           ));
+          check_machines(client.check(), Ok(()), seed, now, steps, &trace)?;
         }
         MsgAction::End(Side::Server, reason) => {
           let ended = server
             .end(S::Instant::from(now), S::End::from(reason))
             .into();
+          server_hold.on_machine_call(false);
           match ended.status() {
             EndStatus::Done => {
               server_end_done = true;
               server_end_pending = false;
-              server_end_retry_ready = false;
+              server_hold.end_retry_ready = false;
             }
             EndStatus::Pending => {
               server_end_pending = true;
-              server_end_retry_ready = false;
+              server_hold.end_retry_ready = false;
             }
           }
-          server_output_idle = false;
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
             TraceKind::End(EndTrace::new(reason, ended.status())),
           ));
+          check_machines(Ok(()), server.check(), seed, now, steps, &trace)?;
         }
       }
 
-      check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+      check_machines(
+        if client_end_done {
+          Ok(())
+        } else {
+          client.check()
+        },
+        if server_end_done {
+          Ok(())
+        } else {
+          server.check()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
     }
   }
 }

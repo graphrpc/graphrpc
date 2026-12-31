@@ -10,8 +10,9 @@ use crate::{
   OutputNeed, OutputTrace, PipeBreakTrace, ProgramAction, ProgramTrace, ReadPauseTrace, Rng, Side,
   SimError, SimErrorKind, SimReport, SweepSummary, TimeJumpTrace, Took, TraceEvent, TraceKind,
   rules::{
-    DoneActivity, Obligations, alloc_scratch, check_machines, compare_runs, draw_program_action,
-    duration_from_nanos_u128, guard_done, owed_reason, random_duration,
+    Obligations, PeerHold, alloc_scratch, check_machines, compare_runs, draw_program_action,
+    duration_from_nanos_u128, left_still_produces, owed_reason, random_duration,
+    reject_post_done_output,
   },
 };
 
@@ -234,8 +235,6 @@ struct Direction {
   read_paused_until: Option<Instant>,
   sender_closed: bool,
   eof_delivered: bool,
-  receiver_paused: bool,
-  min_offer_needed: usize,
   receiver_input_closed: bool,
 }
 
@@ -250,8 +249,6 @@ impl Direction {
       read_paused_until: None,
       sender_closed: false,
       eof_delivered: false,
-      receiver_paused: false,
-      min_offer_needed: 0,
       receiver_input_closed: false,
     }
   }
@@ -320,18 +317,18 @@ impl Direction {
     }
   }
 
-  fn can_read_bytes(&self, now: Instant, max_chunk: usize) -> bool {
+  fn can_read_bytes(&self, now: Instant, max_chunk: usize, hold: &PeerHold) -> bool {
     !self.ready.is_empty()
-      && !self.receiver_paused
+      && !hold.input_paused
       && !self.receiver_input_closed
-      && self.ready.len().min(max_chunk) >= self.min_offer_needed
+      && self.ready.len().min(max_chunk) >= hold.min_offer_needed
       && self.read_paused_until.is_none_or(|until| until <= now)
   }
 
-  fn can_deliver_eof(&self, now: Instant) -> bool {
+  fn can_deliver_eof(&self, now: Instant, hold: &PeerHold) -> bool {
     self.sender_closed
       && !self.eof_delivered
-      && !self.receiver_paused
+      && !hold.input_paused
       && !self.receiver_input_closed
       && self.in_flight.is_empty()
       && self.ready.is_empty()
@@ -354,11 +351,11 @@ impl Direction {
     self.sender_closed && !self.eof_delivered && !self.receiver_input_closed
   }
 
-  fn is_paused_blocking(&self) -> bool {
-    self.receiver_paused && !self.eof_delivered && !self.receiver_input_closed
+  fn is_paused_blocking(&self, hold: &PeerHold) -> bool {
+    hold.input_paused && !self.eof_delivered && !self.receiver_input_closed
   }
 
-  fn next_wakeup(&self, now: Instant, max_chunk: usize) -> Option<Instant> {
+  fn next_wakeup(&self, now: Instant, max_chunk: usize, hold: &PeerHold) -> Option<Instant> {
     if self.receiver_input_closed {
       return None;
     }
@@ -373,9 +370,9 @@ impl Direction {
 
     if let Some(until) = self.read_paused_until
       && until > now
-      && ((!self.ready.is_empty() && self.ready.len().min(max_chunk) >= self.min_offer_needed)
+      && ((!self.ready.is_empty() && self.ready.len().min(max_chunk) >= hold.min_offer_needed)
         || (self.sender_closed && !self.eof_delivered))
-      && !self.receiver_paused
+      && !hold.input_paused
     {
       best = Some(match best {
         Some(prev) => prev.min(until),
@@ -396,7 +393,6 @@ impl Direction {
     self.in_flight.clear();
     self.in_flight_bytes = 0;
     self.ready.clear();
-    self.min_offer_needed = 0;
     self.read_paused_until = None;
   }
 }
@@ -521,14 +517,12 @@ impl PipeSim {
     let mut c2s = Direction::new();
     let mut s2c = Direction::new();
 
-    let mut client_output_idle = false;
-    let mut server_output_idle = false;
+    let mut client_hold = PeerHold::default();
+    let mut server_hold = PeerHold::default();
     let mut client_end_done = false;
     let mut server_end_done = false;
     let mut client_end_pending = false;
     let mut server_end_pending = false;
-    let mut client_end_retry_ready = false;
-    let mut server_end_retry_ready = false;
     let mut client_prog_paused_until: Option<Instant> = None;
     let mut server_prog_paused_until: Option<Instant> = None;
 
@@ -601,35 +595,6 @@ impl PipeSim {
         ));
       }
 
-      // Rule 2: once a peer has returned `EndStatus::Done`, it is asked nothing and may do
-      // nothing further.
-      guard_done(
-        client_end_done,
-        Side::Client,
-        DoneActivity {
-          has_due: client.due().is_some(),
-          can_program_step: client.can_program_step(),
-          ..DoneActivity::default()
-        },
-        seed,
-        now,
-        steps,
-        &trace,
-      )?;
-      guard_done(
-        server_end_done,
-        Side::Server,
-        DoneActivity {
-          has_due: server.due().is_some(),
-          can_program_step: server.can_program_step(),
-          ..DoneActivity::default()
-        },
-        seed,
-        now,
-        steps,
-        &trace,
-      )?;
-
       actions.clear();
 
       if !client_end_done && client.due().is_some_and(|t| t.into() <= now) {
@@ -652,7 +617,7 @@ impl PipeSim {
         && !client_end_done
         && break_armed_at.is_none()
         && !c2s.sender_closed
-        && !client_output_idle
+        && !client_hold.output_idle
         && c2s.remaining_capacity(config.max_held) > 0
       {
         actions.push(PipeAction::OutputClient);
@@ -662,21 +627,21 @@ impl PipeSim {
         && !server_end_done
         && break_armed_at.is_none()
         && !s2c.sender_closed
-        && !server_output_idle
+        && !server_hold.output_idle
         && s2c.remaining_capacity(config.max_held) > 0
       {
         actions.push(PipeAction::OutputServer);
       }
 
-      if !client_end_done && s2c.can_read_bytes(now, max_chunk_cap) {
+      if !client_end_done && s2c.can_read_bytes(now, max_chunk_cap, &client_hold) {
         actions.push(PipeAction::InputClient);
-      } else if !pipe_broken && !client_end_done && s2c.can_deliver_eof(now) {
+      } else if !pipe_broken && !client_end_done && s2c.can_deliver_eof(now, &client_hold) {
         actions.push(PipeAction::HalfCloseClient);
       }
 
-      if !server_end_done && c2s.can_read_bytes(now, max_chunk_cap) {
+      if !server_end_done && c2s.can_read_bytes(now, max_chunk_cap, &server_hold) {
         actions.push(PipeAction::InputServer);
-      } else if !pipe_broken && !server_end_done && c2s.can_deliver_eof(now) {
+      } else if !pipe_broken && !server_end_done && c2s.can_deliver_eof(now, &server_hold) {
         actions.push(PipeAction::HalfCloseServer);
       }
 
@@ -690,15 +655,15 @@ impl PipeSim {
 
       if let Some(reason) = end_reason {
         if !client_end_done
-          && !s2c.can_read_bytes(now, max_chunk_cap)
-          && (!client_end_pending || client_end_retry_ready)
+          && !s2c.can_read_bytes(now, max_chunk_cap, &client_hold)
+          && (!client_end_pending || client_hold.end_retry_ready)
         {
           actions.push(PipeAction::EndClient(reason));
         }
 
         if !server_end_done
-          && !c2s.can_read_bytes(now, max_chunk_cap)
-          && (!server_end_pending || server_end_retry_ready)
+          && !c2s.can_read_bytes(now, max_chunk_cap, &server_hold)
+          && (!server_end_pending || server_hold.end_retry_ready)
         {
           actions.push(PipeAction::EndServer(reason));
         }
@@ -716,10 +681,10 @@ impl PipeSim {
         };
 
         if !pipe_broken {
-          if !server_end_done && let Some(t) = c2s.next_wakeup(now, max_chunk_cap) {
+          if !server_end_done && let Some(t) = c2s.next_wakeup(now, max_chunk_cap, &server_hold) {
             consider(t);
           }
-          if !client_end_done && let Some(t) = s2c.next_wakeup(now, max_chunk_cap) {
+          if !client_end_done && let Some(t) = s2c.next_wakeup(now, max_chunk_cap, &client_hold) {
             consider(t);
           }
         }
@@ -761,7 +726,22 @@ impl PipeSim {
             TraceKind::TimeJump(TimeJumpTrace::new(now, target)),
           ));
           now = target;
-          check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+          check_machines(
+            if client_end_done {
+              Ok(())
+            } else {
+              client.check()
+            },
+            if server_end_done {
+              Ok(())
+            } else {
+              server.check()
+            },
+            seed,
+            now,
+            steps,
+            &trace,
+          )?;
           continue;
         }
 
@@ -788,8 +768,8 @@ impl PipeSim {
           server_end_done,
           client_end_pending,
           server_end_pending,
-          client_paused: s2c.is_paused_blocking() && (!pipe_broken || s2c.has_ready()),
-          server_paused: c2s.is_paused_blocking() && (!pipe_broken || c2s.has_ready()),
+          client_paused: s2c.is_paused_blocking(&client_hold) && (!pipe_broken || s2c.has_ready()),
+          server_paused: c2s.is_paused_blocking(&server_hold) && (!pipe_broken || c2s.has_ready()),
           octets_in_flight: !pipe_broken && (c2s.has_in_flight() || s2c.has_in_flight()),
           octets_ready: c2s.has_ready() || s2c.has_ready(),
           border_pending: false,
@@ -808,6 +788,32 @@ impl PipeSim {
             trace,
           ));
         }
+
+        // Once, at the end, check whether either finished peer still produces output.
+        let client_left: Left = {
+          let mut room = C::Room::from(&mut room_buf[..max_write_cap]);
+          client.output(C::Instant::from(now), &mut room).into()
+        };
+        reject_post_done_output(
+          Side::Client,
+          left_still_produces(client_left),
+          seed,
+          now,
+          steps,
+          &trace,
+        )?;
+        let server_left: Left = {
+          let mut room = S::Room::from(&mut room_buf[..max_write_cap]);
+          server.output(S::Instant::from(now), &mut room).into()
+        };
+        reject_post_done_output(
+          Side::Server,
+          left_still_produces(server_left),
+          seed,
+          now,
+          steps,
+          &trace,
+        )?;
 
         return Ok(
           SimReport::new(now, steps, client_octets, server_octets, trace).with_observations(
@@ -834,33 +840,18 @@ impl PipeSim {
       match actions[idx] {
         PipeAction::RunClient => {
           client.run(C::Instant::from(now));
-          client_output_idle = false;
-          s2c.receiver_paused = false;
-          s2c.min_offer_needed = 0;
-          if client_end_pending {
-            client_end_retry_ready = true;
-          }
+          client_hold.on_machine_call(client_end_pending);
           trace.push(TraceEvent::new(now, Some(Side::Client), TraceKind::Run));
         }
         PipeAction::RunServer => {
           server.run(S::Instant::from(now));
-          server_output_idle = false;
-          c2s.receiver_paused = false;
-          c2s.min_offer_needed = 0;
-          if server_end_pending {
-            server_end_retry_ready = true;
-          }
+          server_hold.on_machine_call(server_end_pending);
           trace.push(TraceEvent::new(now, Some(Side::Server), TraceKind::Run));
         }
         PipeAction::ProgramClient => {
           let action = draw_program_action(&mut rng);
           client.program_step(C::Instant::from(now), action);
-          client_output_idle = false;
-          s2c.receiver_paused = false;
-          s2c.min_offer_needed = 0;
-          if client_end_pending {
-            client_end_retry_ready = true;
-          }
+          client_hold.on_machine_call(client_end_pending);
           if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
             let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
             client_prog_paused_until = Some(now.saturating_add(pause));
@@ -874,12 +865,7 @@ impl PipeSim {
         PipeAction::ProgramServer => {
           let action = draw_program_action(&mut rng);
           server.program_step(S::Instant::from(now), action);
-          server_output_idle = false;
-          c2s.receiver_paused = false;
-          c2s.min_offer_needed = 0;
-          if server_end_pending {
-            server_end_retry_ready = true;
-          }
+          server_hold.on_machine_call(server_end_pending);
           if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
             let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
             server_prog_paused_until = Some(now.saturating_add(pause));
@@ -920,16 +906,15 @@ impl PipeSim {
           client_octets += sent as u64;
           total_octets += sent as u64;
           c2s.push_in_flight(now, &mut rng, config, bytes);
-          if sent > 0 {
-            s2c.receiver_paused = false;
-            s2c.min_offer_needed = 0;
+          if sent > 0 || !matches!(left.need(), OutputNeed::Idle) {
+            client_hold.on_machine_call(client_end_pending);
           }
           match left.need() {
             OutputNeed::More => {}
-            OutputNeed::Idle => client_output_idle = true,
+            OutputNeed::Idle => client_hold.output_idle = true,
             OutputNeed::Closed => {
               c2s.sender_closed = true;
-              client_output_idle = true;
+              client_hold.output_idle = true;
             }
           }
           trace.push(TraceEvent::new(
@@ -968,16 +953,15 @@ impl PipeSim {
           server_octets += sent as u64;
           total_octets += sent as u64;
           s2c.push_in_flight(now, &mut rng, config, bytes);
-          if sent > 0 {
-            c2s.receiver_paused = false;
-            c2s.min_offer_needed = 0;
+          if sent > 0 || !matches!(left.need(), OutputNeed::Idle) {
+            server_hold.on_machine_call(server_end_pending);
           }
           match left.need() {
             OutputNeed::More => {}
-            OutputNeed::Idle => server_output_idle = true,
+            OutputNeed::Idle => server_hold.output_idle = true,
             OutputNeed::Closed => {
               s2c.sender_closed = true;
-              server_output_idle = true;
+              server_hold.output_idle = true;
             }
           }
           trace.push(TraceEvent::new(
@@ -988,7 +972,7 @@ impl PipeSim {
         }
         PipeAction::InputClient => {
           let max_offer = s2c.ready.len().min(max_chunk_cap);
-          let min_offer = s2c.min_offer_needed.max(1);
+          let min_offer = client_hold.min_offer_needed.max(1);
           let offer_len = rng.range_usize(min_offer, max_offer);
           for (dst, src) in input_buf[..offer_len]
             .iter_mut()
@@ -1013,21 +997,17 @@ impl PipeSim {
             ));
           }
           s2c.ready.drain(..took.taken());
-          if took.taken() > 0 {
-            client_output_idle = false;
-            s2c.min_offer_needed = 0;
-          }
+          client_hold.on_machine_call(client_end_pending);
           match took.need() {
             InputNeed::Ready => {
               if took.taken() == 0 {
-                s2c.min_offer_needed = offer_len.saturating_add(1);
+                client_hold.min_offer_needed = offer_len.saturating_add(1);
               }
             }
-            InputNeed::Paused => s2c.receiver_paused = true,
+            InputNeed::Paused => client_hold.input_paused = true,
             InputNeed::Closed => {
               s2c.receiver_input_closed = true;
               s2c.clear();
-              client_output_idle = false;
             }
           }
           trace.push(TraceEvent::new(
@@ -1053,7 +1033,7 @@ impl PipeSim {
         }
         PipeAction::InputServer => {
           let max_offer = c2s.ready.len().min(max_chunk_cap);
-          let min_offer = c2s.min_offer_needed.max(1);
+          let min_offer = server_hold.min_offer_needed.max(1);
           let offer_len = rng.range_usize(min_offer, max_offer);
           for (dst, src) in input_buf[..offer_len]
             .iter_mut()
@@ -1078,21 +1058,17 @@ impl PipeSim {
             ));
           }
           c2s.ready.drain(..took.taken());
-          if took.taken() > 0 {
-            server_output_idle = false;
-            c2s.min_offer_needed = 0;
-          }
+          server_hold.on_machine_call(server_end_pending);
           match took.need() {
             InputNeed::Ready => {
               if took.taken() == 0 {
-                c2s.min_offer_needed = offer_len.saturating_add(1);
+                server_hold.min_offer_needed = offer_len.saturating_add(1);
               }
             }
-            InputNeed::Paused => c2s.receiver_paused = true,
+            InputNeed::Paused => server_hold.input_paused = true,
             InputNeed::Closed => {
               c2s.receiver_input_closed = true;
               c2s.clear();
-              server_output_idle = false;
             }
           }
           trace.push(TraceEvent::new(
@@ -1129,7 +1105,7 @@ impl PipeSim {
             ));
           }
           s2c.eof_delivered = true;
-          client_output_idle = false;
+          client_hold.on_machine_call(client_end_pending);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
@@ -1149,7 +1125,7 @@ impl PipeSim {
             ));
           }
           c2s.eof_delivered = true;
-          server_output_idle = false;
+          server_hold.on_machine_call(server_end_pending);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
@@ -1160,49 +1136,66 @@ impl PipeSim {
           let ended = client
             .end(C::Instant::from(now), C::End::from(reason))
             .into();
+          client_hold.on_machine_call(false);
           match ended.status() {
             EndStatus::Done => {
               client_end_done = true;
               client_end_pending = false;
-              client_end_retry_ready = false;
+              client_hold.end_retry_ready = false;
             }
             EndStatus::Pending => {
               client_end_pending = true;
-              client_end_retry_ready = false;
+              client_hold.end_retry_ready = false;
             }
           }
-          client_output_idle = false;
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
             TraceKind::End(EndTrace::new(reason, ended.status())),
           ));
+          check_machines(client.check(), Ok(()), seed, now, steps, &trace)?;
         }
         PipeAction::EndServer(reason) => {
           let ended = server
             .end(S::Instant::from(now), S::End::from(reason))
             .into();
+          server_hold.on_machine_call(false);
           match ended.status() {
             EndStatus::Done => {
               server_end_done = true;
               server_end_pending = false;
-              server_end_retry_ready = false;
+              server_hold.end_retry_ready = false;
             }
             EndStatus::Pending => {
               server_end_pending = true;
-              server_end_retry_ready = false;
+              server_hold.end_retry_ready = false;
             }
           }
-          server_output_idle = false;
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
             TraceKind::End(EndTrace::new(reason, ended.status())),
           ));
+          check_machines(Ok(()), server.check(), seed, now, steps, &trace)?;
         }
       }
 
-      check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+      check_machines(
+        if client_end_done {
+          Ok(())
+        } else {
+          client.check()
+        },
+        if server_end_done {
+          Ok(())
+        } else {
+          server.check()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
     }
   }
 }

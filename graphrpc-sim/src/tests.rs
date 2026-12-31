@@ -56,7 +56,7 @@ impl Machine for EchoClient {
   }
 
   fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
-    if self.sent >= self.to_send.len() {
+    if self.ended_reason.is_some() || self.sent >= self.to_send.len() {
       return Left::closed(0);
     }
     let n = room.write(&self.to_send[self.sent..]);
@@ -339,7 +339,7 @@ impl Machine for CollectingClient {
   }
 
   fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
-    if self.sent >= self.to_send.len() {
+    if self.ended_reason.is_some() || self.sent >= self.to_send.len() {
       return Left::closed(0);
     }
     let n = room.write(&self.to_send[self.sent..]);
@@ -1663,6 +1663,9 @@ impl Machine for MessageEchoClient {
   }
 
   fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    if self.ended.is_some() {
+      return Left::closed(0);
+    }
     let Some(msg) = self.to_send.pop_front() else {
       return Left::closed(0);
     };
@@ -1742,6 +1745,9 @@ impl Machine for MessageEchoServer {
   }
 
   fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+    if self.ended.is_some() {
+      return Left::closed(0);
+    }
     let Some(msg) = self.pending.pop_front() else {
       return if self.peer_eof {
         Left::closed(0)
@@ -1768,6 +1774,9 @@ impl Machine for MessageEchoServer {
 
   fn end(&mut self, _now: Instant, why: Self::End) -> Self::Ended {
     self.ended = Some(why);
+    if matches!(why, EndReason::Broken | EndReason::Shutdown) {
+      self.pending.clear();
+    }
     Ended::done()
   }
 
@@ -2925,7 +2934,7 @@ fn stream_reset_respects_max_open_streams_pair() {
 
   let sig = StreamSignal::new(StreamId::client_uni(0), 7);
 
-  // Broken: client opens client_uni(0) via Reset while max_open_streams = Some(0).
+  // Broken: client opens client_uni(0) via Reset while max_open_streams = Some(0) -> waits -> Hang.
   let zero_cfg = StreamConfig::new()
     .with_delay_range(Duration::ZERO, Duration::ZERO)
     .with_max_open_streams(Some(0));
@@ -2934,7 +2943,7 @@ fn stream_reset_respects_max_open_streams_pair() {
   };
   let mut s_bad = IdleStreamPeer::new();
   let err = StreamSim::run(1, &zero_cfg, &mut c_bad, &mut s_bad).unwrap_err();
-  assert_eq!(err.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(err.kind(), SimErrorKind::Hang);
   assert!(s_bad.resets.is_empty());
 
   // Mended: limit allows 1 open stream -> reset delivered to server cleanly.
@@ -2946,7 +2955,7 @@ fn stream_reset_respects_max_open_streams_pair() {
   StreamSim::run(1, &one_cfg, &mut c_ok, &mut s_ok).expect("reset within limit succeeds");
   assert_eq!(s_ok.resets, vec![sig]);
 
-  // Broken: StopSending opening client_bidi(0) while max_open_streams = Some(0) is also rejected.
+  // Broken: StopSending opening client_bidi(0) while max_open_streams = Some(0) waits -> Hang.
   let bidi_sig = StreamSignal::new(StreamId::client_bidi(0), 7);
   let mut c_stop = ResetOnlyClient {
     pending: Some(StreamAction::StopSending(bidi_sig)),
@@ -2956,7 +2965,7 @@ fn stream_reset_respects_max_open_streams_pair() {
     StreamSim::run(1, &zero_cfg, &mut c_stop, &mut s_stop)
       .unwrap_err()
       .kind(),
-    SimErrorKind::InvalidProgress
+    SimErrorKind::Hang
   );
 
   // Broken: client cannot StopSending on its own one-way send stream client_uni(0).
@@ -3315,55 +3324,50 @@ fn activity_after_done_rejected_across_all_three_carriers_pair() {
     }
   }
 
-  // 1) PipeSim
+  // 1) PipeSim: after Done, neither due() nor run() is called; pending->done runs timer once.
   let pipe_cfg = PipeConfig::new().with_break_after_octets(Some(0));
-  let mut pc_bad = PostDoneTimerMachine::new(true);
-  let mut ps_bad = IdlePeer;
-  let perr = PipeSim::run(71, &pipe_cfg, &mut pc_bad, &mut ps_bad).unwrap_err();
-  assert_eq!(perr.kind(), SimErrorKind::InvalidProgress);
-  assert_eq!(perr.seed(), 71);
-  assert!(perr.steps() >= 1);
-  assert_eq!(pc_bad.run_calls, 0);
+  let mut pc_done = PostDoneTimerMachine::new(true);
+  let mut ps_done = IdlePeer;
+  PipeSim::run(71, &pipe_cfg, &mut pc_done, &mut ps_done).expect("pipe stops asking after Done");
+  assert_eq!(pc_done.run_calls, 0);
 
   let mut pc_ok = PostDoneTimerMachine::new(false);
   let mut ps_ok = IdlePeer;
   PipeSim::run(71, &pipe_cfg, &mut pc_ok, &mut ps_ok).expect("mended pipe pending->done");
   assert_eq!(pc_ok.run_calls, 1);
 
-  // 2) MessageSim
+  // 2) MessageSim: after Done, neither due() nor run() is called; pending->done runs timer once.
   let msg_cfg = MessageConfig::new().with_break_after_messages(Some(0));
-  let mut mc_bad = PostDoneTimerMachine::new(true);
-  let mut ms_bad = IdlePeer;
-  let merr = MessageSim::run(72, &msg_cfg, &mut mc_bad, &mut ms_bad).unwrap_err();
-  assert_eq!(merr.kind(), SimErrorKind::InvalidProgress);
-  assert_eq!(merr.seed(), 72);
-  assert_eq!(mc_bad.run_calls, 0);
+  let mut mc_done = PostDoneTimerMachine::new(true);
+  let mut ms_done = IdlePeer;
+  MessageSim::run(72, &msg_cfg, &mut mc_done, &mut ms_done)
+    .expect("messages stop asking after Done");
+  assert_eq!(mc_done.run_calls, 0);
 
   let mut mc_ok = PostDoneTimerMachine::new(false);
   let mut ms_ok = IdlePeer;
   MessageSim::run(72, &msg_cfg, &mut mc_ok, &mut ms_ok).expect("mended message pending->done");
   assert_eq!(mc_ok.run_calls, 1);
 
-  // 3) StreamSim
+  // 3) StreamSim: after Done, neither due() nor run() is called; pending->done runs timer once.
   let stream_cfg = StreamConfig::new();
-  let mut sc_bad = PostDoneTimerMachine::new(true);
-  let mut ss_bad = IdleStreamPeer::new();
-  let serr = StreamSim::run(73, &stream_cfg, &mut sc_bad, &mut ss_bad).unwrap_err();
-  assert_eq!(serr.kind(), SimErrorKind::InvalidProgress);
-  assert_eq!(serr.seed(), 73);
-  assert_eq!(sc_bad.run_calls, 0);
+  let mut sc_done = PostDoneTimerMachine::new(true);
+  let mut ss_done = IdleStreamPeer::new();
+  StreamSim::run(73, &stream_cfg, &mut sc_done, &mut ss_done)
+    .expect("streams stop asking after Done");
+  assert_eq!(sc_done.run_calls, 0);
 
   let mut sc_ok = PostDoneTimerMachine::new(false);
   let mut ss_ok = IdleStreamPeer::new();
   StreamSim::run(73, &stream_cfg, &mut sc_ok, &mut ss_ok).expect("mended stream pending->done");
   assert_eq!(sc_ok.run_calls, 1);
 
-  // 4) StreamSim rejects writable stream or signal emitted after returning Done.
+  // 4) StreamSim rejects a writable stream still advertised after Done; poll_action is never
+  //    called after Done.
   struct PostDoneStreamActivity {
     emit_stream: bool,
-    emit_signal: bool,
+    poll_after_done: bool,
     ended: bool,
-    signal_sent: bool,
   }
 
   impl StreamMachine for PostDoneStreamActivity {
@@ -3394,12 +3398,8 @@ fn activity_after_done_rejected_across_all_three_carriers_pair() {
     }
 
     fn poll_action(&mut self) -> Option<StreamAction> {
-      if self.ended && self.emit_signal && !self.signal_sent {
-        self.signal_sent = true;
-        return Some(StreamAction::Reset(StreamSignal::new(
-          StreamId::client_uni(0),
-          1,
-        )));
+      if self.ended {
+        self.poll_after_done = true;
       }
       None
     }
@@ -3418,9 +3418,8 @@ fn activity_after_done_rejected_across_all_three_carriers_pair() {
 
   let mut st_bad = PostDoneStreamActivity {
     emit_stream: true,
-    emit_signal: false,
+    poll_after_done: false,
     ended: false,
-    signal_sent: false,
   };
   let mut st_peer = IdleStreamPeer::new();
   assert_eq!(
@@ -3429,20 +3428,17 @@ fn activity_after_done_rejected_across_all_three_carriers_pair() {
       .kind(),
     SimErrorKind::InvalidProgress
   );
+  assert!(!st_bad.poll_after_done);
 
-  let mut sig_bad = PostDoneStreamActivity {
+  let mut st_ok = PostDoneStreamActivity {
     emit_stream: false,
-    emit_signal: true,
+    poll_after_done: false,
     ended: false,
-    signal_sent: false,
   };
-  let mut sig_peer = IdleStreamPeer::new();
-  assert_eq!(
-    StreamSim::run(75, &stream_cfg, &mut sig_bad, &mut sig_peer)
-      .unwrap_err()
-      .kind(),
-    SimErrorKind::InvalidProgress
-  );
+  let mut st_ok_peer = IdleStreamPeer::new();
+  StreamSim::run(75, &stream_cfg, &mut st_ok, &mut st_ok_peer)
+    .expect("finished stream machine is not polled after Done");
+  assert!(!st_ok.poll_after_done);
 }
 
 #[test]
@@ -4386,4 +4382,634 @@ fn run_seeds_summary_reports_which_marks_were_never_set() {
   .expect("stream seed sweep completes");
   assert_eq!(stream_summary.seeds_run(), 20);
   assert_eq!(stream_summary.missing_marks(), MARK_NEVER_HIT);
+}
+
+// ── Unified hold clearing, post-Done silence/output probe, stream close & signal credit ────
+
+#[test]
+fn done_asks_nothing_and_end_probe_catches_post_done_output_pair() {
+  struct StrictDoneMachine {
+    done: bool,
+    emit_output_after_done: bool,
+  }
+
+  impl Machine for StrictDoneMachine {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _input: Input<'_>) -> Self::Took {
+      assert!(!self.done, "input called after Done");
+      Took::ready(0)
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if self.done && self.emit_output_after_done {
+        let n = room.write(&[0xee]);
+        return Left::idle(n);
+      }
+      Left::idle(0)
+    }
+
+    fn due(&self) -> Option<Instant> {
+      assert!(!self.done, "due called after Done");
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {
+      assert!(!self.done, "run called after Done");
+    }
+
+    fn can_program_step(&self) -> bool {
+      assert!(!self.done, "can_program_step called after Done");
+      false
+    }
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      assert!(!self.done, "end called twice after Done");
+      self.done = true;
+      Ended::done()
+    }
+  }
+
+  impl StreamMachine for StrictDoneMachine {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      assert!(!self.done, "stream input called after Done");
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      assert!(!self.done, "stream output called after Done");
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if self.done && self.emit_output_after_done {
+        out.push(StreamId::client_uni(0));
+      }
+    }
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      assert!(!self.done, "poll_action called after Done");
+      None
+    }
+
+    fn due(&self) -> Option<Instant> {
+      assert!(!self.done, "due called after Done");
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {
+      assert!(!self.done, "run called after Done");
+    }
+
+    fn can_program_step(&self) -> bool {
+      assert!(!self.done, "can_program_step called after Done");
+      false
+    }
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      assert!(!self.done, "end called twice after Done");
+      self.done = true;
+      Ended::done()
+    }
+  }
+
+  // PipeSim: right machine asks nothing after Done and succeeds; broken machine producing 1 byte
+  // via output() after Done is caught as InvalidProgress.
+  let pipe_cfg = PipeConfig::new().with_break_after_octets(Some(0));
+  let mut pc_ok = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: false,
+  };
+  let mut ps_ok = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: false,
+  };
+  PipeSim::run(101, &pipe_cfg, &mut pc_ok, &mut ps_ok).expect("pipe strict Done passes");
+
+  let mut pc_bad = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: true,
+  };
+  let mut ps_bad = IdlePeer;
+  let perr = PipeSim::run(101, &pipe_cfg, &mut pc_bad, &mut ps_bad).unwrap_err();
+  assert_eq!(perr.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(perr.seed(), 101);
+
+  // MessageSim: right passes, broken post-Done output caught as InvalidProgress.
+  let msg_cfg = MessageConfig::new().with_break_after_messages(Some(0));
+  let mut mc_ok = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: false,
+  };
+  let mut ms_ok = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: false,
+  };
+  MessageSim::run(102, &msg_cfg, &mut mc_ok, &mut ms_ok).expect("message strict Done passes");
+
+  let mut mc_bad = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: true,
+  };
+  let mut ms_bad = IdlePeer;
+  let merr = MessageSim::run(102, &msg_cfg, &mut mc_bad, &mut ms_bad).unwrap_err();
+  assert_eq!(merr.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(merr.seed(), 102);
+
+  // StreamSim: right asks nothing after Done and passes; broken advertising stream after Done
+  // is caught as InvalidProgress.
+  let stream_cfg = StreamConfig::new();
+  let mut sc_ok = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: false,
+  };
+  let mut ss_ok = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: false,
+  };
+  StreamSim::run(103, &stream_cfg, &mut sc_ok, &mut ss_ok).expect("stream strict Done passes");
+
+  let mut sc_bad = StrictDoneMachine {
+    done: false,
+    emit_output_after_done: true,
+  };
+  let mut ss_bad = IdleStreamPeer::new();
+  let serr = StreamSim::run(103, &stream_cfg, &mut sc_bad, &mut ss_bad).unwrap_err();
+  assert_eq!(serr.kind(), SimErrorKind::InvalidProgress);
+  assert_eq!(serr.seed(), 103);
+}
+
+#[test]
+fn input_paused_zero_wakes_idle_output_on_pipe_and_messages_pair() {
+  struct PauseThenReplyServer {
+    queue_reply: bool,
+    reply_pending: bool,
+    reply_sent: bool,
+    consumed: bool,
+    peer_eof: bool,
+  }
+
+  impl Machine for PauseThenReplyServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          if !self.reply_sent {
+            if self.queue_reply {
+              self.reply_pending = true;
+            }
+            return Took::paused(0);
+          }
+          self.consumed = true;
+          Took::ready(b.len())
+        }
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.peer_eof = true;
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(&mut self, _now: Instant, room: &mut Self::Room<'_>) -> Self::Left {
+      if self.reply_pending {
+        self.reply_pending = false;
+        self.reply_sent = true;
+        let n = room.write(&[0x5a]);
+        return Left::idle(n);
+      }
+      if self.peer_eof {
+        Left::closed(0)
+      } else {
+        Left::idle(0)
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  // PipeSim seed 0: server returns Left::idle(0) first, then on client octet queues reply and
+  // returns Took::paused(0); output wakes, writes reply, input resumes and finishes cleanly.
+  let pipe_cfg = PipeConfig::new();
+  let mut pc_ok = EchoClient::new(vec![0x11]);
+  pc_ok.expected_len = 1;
+  let mut ps_ok = PauseThenReplyServer {
+    queue_reply: true,
+    reply_pending: false,
+    reply_sent: false,
+    consumed: false,
+    peer_eof: false,
+  };
+  PipeSim::run(0, &pipe_cfg, &mut pc_ok, &mut ps_ok)
+    .expect("pipe output wakes after Took::paused(0)");
+  assert!(ps_ok.consumed);
+  assert_eq!(pc_ok.received, vec![0x5a]);
+
+  // Broken pipe server pauses without queueing any reply -> Hang.
+  let mut pc_bad = EchoClient::new(vec![0x11]);
+  pc_bad.expected_len = 0;
+  let mut ps_bad = PauseThenReplyServer {
+    queue_reply: false,
+    reply_pending: false,
+    reply_sent: false,
+    consumed: false,
+    peer_eof: false,
+  };
+  assert_eq!(
+    PipeSim::run(0, &pipe_cfg, &mut pc_bad, &mut ps_bad)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::Hang
+  );
+
+  // MessageSim seed 0: same pattern succeeds for right machine and hangs for broken machine.
+  let msg_cfg = MessageConfig::new();
+  let mut mc_ok = MessageEchoClient::new(vec![vec![0x11]]);
+  mc_ok.expected_count = 1;
+  let mut ms_ok = PauseThenReplyServer {
+    queue_reply: true,
+    reply_pending: false,
+    reply_sent: false,
+    consumed: false,
+    peer_eof: false,
+  };
+  MessageSim::run(0, &msg_cfg, &mut mc_ok, &mut ms_ok)
+    .expect("message output wakes after Took::paused(0)");
+  assert!(ms_ok.consumed);
+  assert_eq!(mc_ok.received, vec![vec![0x5a]]);
+
+  let mut mc_bad = MessageEchoClient::new(vec![vec![0x11]]);
+  mc_bad.expected_count = 0;
+  let mut ms_bad = PauseThenReplyServer {
+    queue_reply: false,
+    reply_pending: false,
+    reply_sent: false,
+    consumed: false,
+    peer_eof: false,
+  };
+  assert_eq!(
+    MessageSim::run(0, &msg_cfg, &mut mc_bad, &mut ms_bad)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::Hang
+  );
+}
+
+#[test]
+fn stream_output_clears_receiver_pause_so_peer_fin_delivers_pair() {
+  struct PauseAndReplyStreamServer {
+    send_reply: bool,
+    need_reply: bool,
+    replied: bool,
+    saw_fin: bool,
+  }
+
+  impl StreamMachine for PauseAndReplyStreamServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          if self.send_reply {
+            self.need_reply = true;
+          }
+          Took::paused(b.len())
+        }
+        Input::Border => Took::ready(0),
+        Input::End => {
+          self.saw_fin = true;
+          Took::ready(0)
+        }
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      self.need_reply = false;
+      self.replied = true;
+      let n = room.write(&[0x77]);
+      Left::closed(n)
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if self.need_reply && !self.replied {
+        out.push(StreamId::client_bidi(0));
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+  let b0 = StreamId::client_bidi(0);
+
+  // Right: server pauses on client octet, writes reply, and output clears stall so FIN arrives.
+  let mut c_ok = MultiStreamClient::new(&[(b0, &[0x22])], &[]);
+  let mut s_ok = PauseAndReplyStreamServer {
+    send_reply: true,
+    need_reply: false,
+    replied: false,
+    saw_fin: false,
+  };
+  let rep = StreamSim::run(1, &cfg, &mut c_ok, &mut s_ok)
+    .expect("stream output clears receiver pause for FIN");
+  assert!(s_ok.saw_fin);
+  assert_eq!(rep.open_streams(), 0);
+
+  // Broken: server pauses and never writes or runs -> FIN remains blocked -> Hang.
+  let mut c_bad = MultiStreamClient::new(&[(b0, &[0x22])], &[]);
+  let mut s_bad = PauseAndReplyStreamServer {
+    send_reply: false,
+    need_reply: false,
+    replied: false,
+    saw_fin: false,
+  };
+  assert_eq!(
+    StreamSim::run(1, &cfg, &mut c_bad, &mut s_bad)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::Hang
+  );
+  assert!(!s_bad.saw_fin);
+}
+
+#[test]
+fn reader_closed_stream_frees_open_limit_slot_pair() {
+  struct CloseOnFirstStreamServer {
+    close_first: bool,
+    seen: usize,
+  }
+
+  impl StreamMachine for CloseOnFirstStreamServer {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, stream: StreamId, input: Input<'_>) -> Self::Took {
+      match input {
+        Input::Octets(b) => {
+          self.seen += 1;
+          if stream == StreamId::client_uni(0) {
+            if self.close_first {
+              Took::closed(b.len())
+            } else {
+              Took::paused(b.len())
+            }
+          } else {
+            Took::ready(b.len())
+          }
+        }
+        Input::Border | Input::End => Took::ready(0),
+      }
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg = StreamConfig::new()
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_max_open_streams(Some(1));
+  let u0 = StreamId::client_uni(0);
+  let u1 = StreamId::client_uni(1);
+
+  // Right: server closes first uni stream with Took::closed(1), freeing slot for second stream.
+  let mut c_ok = MultiStreamClient::new(&[], &[(u0, &[1]), (u1, &[2])]);
+  let mut s_ok = CloseOnFirstStreamServer {
+    close_first: true,
+    seen: 0,
+  };
+  let rep = StreamSim::run(2, &cfg, &mut c_ok, &mut s_ok)
+    .expect("Took::closed frees max_open_streams slot");
+  assert_eq!(s_ok.seen, 2);
+  assert_eq!(rep.open_streams(), 0);
+
+  // Broken: server pauses first uni stream without closing or resuming -> second stream blocked.
+  let mut c_bad = MultiStreamClient::new(&[], &[(u0, &[1]), (u1, &[2])]);
+  let mut s_bad = CloseOnFirstStreamServer {
+    close_first: false,
+    seen: 0,
+  };
+  assert_eq!(
+    StreamSim::run(2, &cfg, &mut c_bad, &mut s_bad)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::Hang
+  );
+}
+
+#[test]
+fn queued_signals_wait_for_open_stream_credit_pair() {
+  struct TwoResetClient {
+    actions: VecDeque<StreamAction>,
+  }
+
+  impl StreamMachine for TwoResetClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      _room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      Left::idle(0)
+    }
+
+    fn writable_streams(&self, _out: &mut Vec<StreamId>) {}
+
+    fn poll_action(&mut self) -> Option<StreamAction> {
+      self.actions.pop_front()
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let s0 = StreamSignal::new(StreamId::client_uni(0), 1);
+  let s1 = StreamSignal::new(StreamId::client_uni(1), 2);
+
+  // Right: with max_open_streams = Some(1), second reset waits until first reset delivers.
+  let one_cfg = StreamConfig::new()
+    .with_delay_range(Duration::ZERO, Duration::ZERO)
+    .with_max_open_streams(Some(1));
+  let mut c_ok = TwoResetClient {
+    actions: VecDeque::from([StreamAction::Reset(s0), StreamAction::Reset(s1)]),
+  };
+  let mut s_ok = IdleStreamPeer::new();
+  StreamSim::run(3, &one_cfg, &mut c_ok, &mut s_ok)
+    .expect("second reset waits for open-stream credit");
+  assert_eq!(s_ok.resets, vec![s0, s1]);
+
+  // Broken: with max_open_streams = Some(0), waiting resets never gain credit -> Hang.
+  let zero_cfg = one_cfg.with_max_open_streams(Some(0));
+  let mut c_bad = TwoResetClient {
+    actions: VecDeque::from([StreamAction::Reset(s0), StreamAction::Reset(s1)]),
+  };
+  let mut s_bad = IdleStreamPeer::new();
+  assert_eq!(
+    StreamSim::run(3, &zero_cfg, &mut c_bad, &mut s_bad)
+      .unwrap_err()
+      .kind(),
+    SimErrorKind::Hang
+  );
+  assert!(s_bad.resets.is_empty());
+}
+
+#[test]
+fn report_counts_streams_left_open_without_fin() {
+  struct OpenIdleStreamClient {
+    close_with_fin: bool,
+    sent: bool,
+  }
+
+  impl StreamMachine for OpenIdleStreamClient {
+    type Instant = Instant;
+    type Took = Took;
+    type Room<'a> = Room<'a>;
+    type Left = Left;
+    type End = EndReason;
+    type Ended = Ended;
+
+    fn input(&mut self, _now: Instant, _stream: StreamId, _input: Input<'_>) -> Self::Took {
+      Took::ready(0)
+    }
+
+    fn output(
+      &mut self,
+      _now: Instant,
+      _stream: StreamId,
+      room: &mut Self::Room<'_>,
+    ) -> Self::Left {
+      self.sent = true;
+      let n = room.write(&[0x33]);
+      if self.close_with_fin {
+        Left::closed(n)
+      } else {
+        Left::idle(n)
+      }
+    }
+
+    fn writable_streams(&self, out: &mut Vec<StreamId>) {
+      if !self.sent {
+        out.push(StreamId::client_uni(0));
+      }
+    }
+
+    fn due(&self) -> Option<Instant> {
+      None
+    }
+
+    fn run(&mut self, _now: Instant) {}
+
+    fn end(&mut self, _now: Instant, _why: Self::End) -> Self::Ended {
+      Ended::done()
+    }
+  }
+
+  let cfg = StreamConfig::new().with_delay_range(Duration::ZERO, Duration::ZERO);
+
+  // Open without FIN: run succeeds and SimReport records 1 open stream.
+  let mut c_open = OpenIdleStreamClient {
+    close_with_fin: false,
+    sent: false,
+  };
+  let mut s_open = IdleStreamPeer::new();
+  let r_open = StreamSim::run(4, &cfg, &mut c_open, &mut s_open).expect("open stream allowed");
+  assert_eq!(r_open.open_streams(), 1);
+
+  // Closed with FIN: run succeeds and SimReport records 0 open streams.
+  let mut c_closed = OpenIdleStreamClient {
+    close_with_fin: true,
+    sent: false,
+  };
+  let mut s_closed = IdleStreamPeer::new();
+  let r_closed =
+    StreamSim::run(4, &cfg, &mut c_closed, &mut s_closed).expect("closed stream completes");
+  assert_eq!(r_closed.open_streams(), 0);
 }

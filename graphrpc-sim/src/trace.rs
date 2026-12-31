@@ -511,6 +511,7 @@ pub struct SimReport {
   steps: usize,
   client_octets: u64,
   server_octets: u64,
+  open_streams: usize,
   client_digest: u64,
   server_digest: u64,
   client_marks: u128,
@@ -532,12 +533,20 @@ impl SimReport {
       steps,
       client_octets,
       server_octets,
+      open_streams: 0,
       client_digest: 0,
       server_digest: 0,
       client_marks: 0,
       server_marks: 0,
       trace,
     }
+  }
+
+  /// Sets how many streams remained open (without an end or reset) when the run completed.
+  #[must_use]
+  pub const fn with_open_streams(mut self, open_streams: usize) -> Self {
+    self.open_streams = open_streams;
+    self
   }
 
   /// Attaches final peer state digests and reached mark bitmasks to this report.
@@ -574,6 +583,11 @@ impl SimReport {
   /// Returns total octets sent by the server side.
   pub const fn server_octets(&self) -> u64 {
     self.server_octets
+  }
+
+  /// Returns how many streams remained open (without a FIN, reset, or reader close) at run end.
+  pub const fn open_streams(&self) -> usize {
+    self.open_streams
   }
 
   /// Returns the final 64-bit state digest reported by the client machine.

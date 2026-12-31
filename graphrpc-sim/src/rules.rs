@@ -1,23 +1,29 @@
 //! Shared carrier invariants enforced across [`PipeSim`](crate::PipeSim),
 //! [`MessageSim`](crate::MessageSim), and [`StreamSim`](crate::StreamSim).
 //!
-//! Three structural rules govern all three carriers:
+//! Structural rules shared across all three carriers:
 //!
 //! 1. **Nothing owed on either side ([`owed_reason`]):** a run succeeds only when every
 //!    outstanding carrier obligation (in-flight or ready octets, pending borders or EOFs, paused
-//!    receivers, streams held back by open limits, undelivered resets/stops, or unfinished `end`
-//!    calls) and every peer obligation (`is_owed`) has been discharged.
-//! 2. **Done means done ([`guard_done`]):** once a peer returns [`EndStatus::Done`](crate::EndStatus::Done),
-//!    it is asked nothing further and may schedule no timer, program step, output, stream, or
-//!    signal; any activity after `Done` fails immediately with [`SimErrorKind::InvalidProgress`]
-//!    naming the seed, step, side, and cause.
-//! 3. **Bounded buffers and full-range delays ([`alloc_scratch`], [`random_duration`]):** buffer
+//!    receivers, streams or signals held back by open limits, undelivered resets/stops, or
+//!    unfinished `end` calls) and every peer obligation (`is_owed`) has been discharged.
+//! 2. **Every call invalidates prior holds ([`PeerHold::on_machine_call`]):** a peer's "idle",
+//!    "paused", and short-offer marks hold only until the next call into that machine that can
+//!    change its state.
+//! 3. **Done means done ([`reject_post_done_output`]):** once a peer returns
+//!    [`EndStatus::Done`](crate::EndStatus::Done), the loop asks it nothing further (`due`,
+//!    `can_program_step`, `poll_action`, `input`, `run`, `program_step`, `end`); once, at the end
+//!    of a run, the harness probes whether `output` still produces anything and fails with
+//!    [`SimErrorKind::InvalidProgress`] if so.
+//! 4. **Bounded buffers and full-range delays ([`alloc_scratch`], [`random_duration`]):** buffer
 //!    capacities are clamped/checked without panicking and delay sampling covers the full
 //!    [`Duration`] range without `u64` nanosecond truncation.
 
 use core::time::Duration;
 
-use crate::{ProgramAction, Rng, Side, SimError, SimErrorKind, SimReport, TraceEvent};
+use crate::{
+  Left, OutputNeed, ProgramAction, Rng, Side, SimError, SimErrorKind, SimReport, TraceEvent,
+};
 
 /// Maximum scratch buffer size allocated by a simulator (16 MiB).
 ///
@@ -104,58 +110,64 @@ pub(crate) fn owed_reason(o: &Obligations) -> Option<&'static str> {
   None
 }
 
-/// Snapshot of a peer's declared post-`Done` activity checked by [`guard_done`].
+/// Per-peer hold state ("idle", "paused", short-offer threshold, and `end()` retry readiness)
+/// shared across carriers so every call into a machine clears prior holds through one function.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DoneActivity {
-  pub has_due: bool,
-  pub can_program_step: bool,
-  pub has_writable_stream: bool,
-  pub has_signal: bool,
+pub(crate) struct PeerHold {
+  pub output_idle: bool,
+  pub input_paused: bool,
+  pub min_offer_needed: usize,
+  pub need_more: bool,
+  pub end_retry_ready: bool,
 }
 
-/// Rule 2: verifies that a peer which has already returned `EndStatus::Done` has no remaining
-/// timer, program step, writable stream, or signal activity.
-pub(crate) fn guard_done(
-  done: bool,
+impl PeerHold {
+  /// Clears prior "idle", "paused", and short-offer holds whenever a call enters the machine, and
+  /// marks a pending `end()` eligible for retry.
+  pub(crate) fn on_machine_call(&mut self, end_pending: bool) {
+    self.output_idle = false;
+    self.input_paused = false;
+    self.min_offer_needed = 0;
+    self.need_more = false;
+    if end_pending {
+      self.end_retry_ready = true;
+    }
+  }
+}
+
+/// Checks the single end-of-run output probe for a peer that already returned `EndStatus::Done`.
+///
+/// Any produced octets or [`OutputNeed::More`] (on pipe/message carriers), or any advertised
+/// writable stream (on multi-stream carriers), fails with [`SimErrorKind::InvalidProgress`].
+pub(crate) fn reject_post_done_output(
   side: Side,
-  activity: DoneActivity,
+  still_producing: bool,
   seed: u64,
   at: crate::Instant,
   steps: usize,
   trace: &[TraceEvent],
 ) -> Result<(), SimError> {
-  if !done {
+  if !still_producing {
     return Ok(());
   }
 
-  let detail = if activity.has_due {
-    Some("armed a timer after returning Done")
-  } else if activity.can_program_step {
-    Some("requested a program step after returning Done")
-  } else if activity.has_writable_stream {
-    Some("advertised a writable stream after returning Done")
-  } else if activity.has_signal {
-    Some("emitted a stream signal after returning Done")
-  } else {
-    None
+  let who = match side {
+    Side::Client => "client",
+    Side::Server => "server",
   };
+  Err(SimError::with_detail(
+    SimErrorKind::InvalidProgress,
+    seed,
+    at,
+    steps,
+    format!("{who} still produced output after returning Done"),
+    trace.to_vec(),
+  ))
+}
 
-  if let Some(msg) = detail {
-    let who = match side {
-      Side::Client => "client",
-      Side::Server => "server",
-    };
-    return Err(SimError::with_detail(
-      SimErrorKind::InvalidProgress,
-      seed,
-      at,
-      steps,
-      format!("{who} {msg}"),
-      trace.to_vec(),
-    ));
-  }
-
-  Ok(())
+/// Returns `true` if a [`Left`] result from the end-of-run `output` probe still produces work.
+pub(crate) const fn left_still_produces(left: Left) -> bool {
+  left.written() > 0 || matches!(left.need(), OutputNeed::More)
 }
 
 /// Runs both peers' `check` hooks after a step, stopping immediately with seed and step on any

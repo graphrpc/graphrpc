@@ -11,8 +11,8 @@ use crate::{
   StreamInputTrace, StreamOutputTrace, StreamSignal, SweepSummary, TimeJumpTrace, Took, TraceEvent,
   TraceKind,
   rules::{
-    DoneActivity, Obligations, alloc_scratch, check_machines, compare_runs, draw_program_action,
-    guard_done, owed_reason, random_duration,
+    Obligations, PeerHold, alloc_scratch, check_machines, compare_runs, draw_program_action,
+    owed_reason, random_duration, reject_post_done_output,
   },
 };
 
@@ -423,7 +423,7 @@ impl StreamChannel {
   }
 
   fn is_done(&self) -> bool {
-    self.fin_delivered || self.reset_delivered || (self.receiver_closed && self.stop_delivered)
+    self.fin_delivered || self.reset_delivered || self.receiver_closed
   }
 
   fn clear_buffers(&mut self) {
@@ -572,12 +572,31 @@ impl StreamChannel {
 enum MultiAction {
   Run(Side),
   Program(Side),
+  DispatchSignal(Side),
   Output(Side, StreamId),
   InputBytes(Side, StreamId),
   InputEnd(Side, StreamId),
   DeliverReset(Side, StreamId),
   DeliverStopSending(Side, StreamId),
   End(Side),
+}
+
+enum SignalOutcome {
+  Scheduled,
+  WaitingForOpenLimit,
+  Invalid(&'static str),
+}
+
+fn clear_stream_holds(
+  hold: &mut PeerHold,
+  end_pending: bool,
+  recv_channels: &mut BTreeMap<StreamId, StreamChannel>,
+) {
+  hold.on_machine_call(end_pending);
+  for chan in recv_channels.values_mut() {
+    chan.receiver_stalled = false;
+    chan.min_offer_needed = 0;
+  }
 }
 
 fn is_stream_open(
@@ -728,14 +747,16 @@ impl StreamSim {
     let mut c2s: BTreeMap<StreamId, StreamChannel> = BTreeMap::new();
     let mut s2c: BTreeMap<StreamId, StreamChannel> = BTreeMap::new();
 
+    let mut client_hold = PeerHold::default();
+    let mut server_hold = PeerHold::default();
+    let mut client_waiting_signals: VecDeque<StreamAction> = VecDeque::new();
+    let mut server_waiting_signals: VecDeque<StreamAction> = VecDeque::new();
     let mut client_prog_paused_until: Option<Instant> = None;
     let mut server_prog_paused_until: Option<Instant> = None;
     let mut client_end_done = false;
     let mut server_end_done = false;
     let mut client_end_pending = false;
     let mut server_end_pending = false;
-    let mut client_end_retry_ready = false;
-    let mut server_end_retry_ready = false;
     let mut shutting_down = false;
 
     let mut client_octets: u64 = 0;
@@ -768,48 +789,13 @@ impl StreamSim {
     check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
 
     loop {
-      // Rule 2: once a peer has returned `EndStatus::Done`, it is asked nothing and may do
-      // nothing further.
-      if client_end_done {
-        writable.clear();
-        client.writable_streams(&mut writable);
-        guard_done(
-          true,
-          Side::Client,
-          DoneActivity {
-            has_due: client.due().is_some(),
-            can_program_step: client.can_program_step(),
-            has_writable_stream: !writable.is_empty(),
-            has_signal: client.poll_action().is_some(),
-          },
-          seed,
-          now,
-          steps,
-          &trace,
-        )?;
-      }
-      if server_end_done {
-        writable.clear();
-        server.writable_streams(&mut writable);
-        guard_done(
-          true,
-          Side::Server,
-          DoneActivity {
-            has_due: server.due().is_some(),
-            can_program_step: server.can_program_step(),
-            has_writable_stream: !writable.is_empty(),
-            has_signal: server.poll_action().is_some(),
-          },
-          seed,
-          now,
-          steps,
-          &trace,
-        )?;
-      }
-
-      // Poll at most one control signal per step so unbounded `poll_action()` loops cannot defeat
-      // `config.max_steps`.
-      if !client_end_done && let Some(action) = client.poll_action() {
+      // Poll at most one control signal per step (only while no prior signal is waiting on the
+      // open-stream limit) so unbounded `poll_action()` loops cannot defeat `config.max_steps`
+      // and signals beyond the open limit wait rather than failing immediately.
+      if !client_end_done
+        && client_waiting_signals.is_empty()
+        && let Some(action) = client.poll_action()
+      {
         if steps >= config.max_steps {
           return Err(SimError::new(
             SimErrorKind::StepLimitExceeded,
@@ -820,7 +806,8 @@ impl StreamSim {
           ));
         }
         steps += 1;
-        schedule_signal(
+        clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
+        match schedule_signal(
           &mut rng,
           now,
           config,
@@ -831,22 +818,39 @@ impl StreamSim {
           &mut known_to_server,
           &mut c2s,
           &mut s2c,
-        )
-        .map_err(|detail| {
-          SimError::with_detail(
-            SimErrorKind::InvalidProgress,
-            seed,
-            now,
-            steps,
-            format!("client {detail}"),
-            trace.clone(),
-          )
-        })?;
-        check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+        ) {
+          SignalOutcome::Scheduled => {}
+          SignalOutcome::WaitingForOpenLimit => client_waiting_signals.push_back(action),
+          SignalOutcome::Invalid(detail) => {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              format!("client {detail}"),
+              trace,
+            ));
+          }
+        }
+        check_machines(
+          client.check(),
+          if server_end_done {
+            Ok(())
+          } else {
+            server.check()
+          },
+          seed,
+          now,
+          steps,
+          &trace,
+        )?;
         continue;
       }
 
-      if !server_end_done && let Some(action) = server.poll_action() {
+      if !server_end_done
+        && server_waiting_signals.is_empty()
+        && let Some(action) = server.poll_action()
+      {
         if steps >= config.max_steps {
           return Err(SimError::new(
             SimErrorKind::StepLimitExceeded,
@@ -857,7 +861,8 @@ impl StreamSim {
           ));
         }
         steps += 1;
-        schedule_signal(
+        clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
+        match schedule_signal(
           &mut rng,
           now,
           config,
@@ -868,18 +873,32 @@ impl StreamSim {
           &mut known_to_server,
           &mut c2s,
           &mut s2c,
-        )
-        .map_err(|detail| {
-          SimError::with_detail(
-            SimErrorKind::InvalidProgress,
-            seed,
-            now,
-            steps,
-            format!("server {detail}"),
-            trace.clone(),
-          )
-        })?;
-        check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+        ) {
+          SignalOutcome::Scheduled => {}
+          SignalOutcome::WaitingForOpenLimit => server_waiting_signals.push_back(action),
+          SignalOutcome::Invalid(detail) => {
+            return Err(SimError::with_detail(
+              SimErrorKind::InvalidProgress,
+              seed,
+              now,
+              steps,
+              format!("server {detail}"),
+              trace,
+            ));
+          }
+        }
+        check_machines(
+          if client_end_done {
+            Ok(())
+          } else {
+            client.check()
+          },
+          server.check(),
+          seed,
+          now,
+          steps,
+          &trace,
+        )?;
         continue;
       }
 
@@ -915,6 +934,19 @@ impl StreamSim {
 
       if !shutting_down {
         let client_open = open_stream_count_for(Side::Client, &opened_streams, &c2s, &s2c);
+        if let Some(&sig_action) = client_waiting_signals.front() {
+          if signal_has_open_room(
+            Side::Client,
+            sig_action,
+            &opened_streams,
+            client_open,
+            config,
+          ) {
+            actions.push(MultiAction::DispatchSignal(Side::Client));
+          } else {
+            blocked_streams = true;
+          }
+        }
         writable.clear();
         client.writable_streams(&mut writable);
         for &stream in &writable {
@@ -971,6 +1003,19 @@ impl StreamSim {
         }
 
         let server_open = open_stream_count_for(Side::Server, &opened_streams, &c2s, &s2c);
+        if let Some(&sig_action) = server_waiting_signals.front() {
+          if signal_has_open_room(
+            Side::Server,
+            sig_action,
+            &opened_streams,
+            server_open,
+            config,
+          ) {
+            actions.push(MultiAction::DispatchSignal(Side::Server));
+          } else {
+            blocked_streams = true;
+          }
+        }
         writable.clear();
         server.writable_streams(&mut writable);
         for &stream in &writable {
@@ -1070,10 +1115,10 @@ impl StreamSim {
             blocked_streams = true;
           }
         }
-        if !client_end_done && (!client_end_pending || client_end_retry_ready) {
+        if !client_end_done && (!client_end_pending || client_hold.end_retry_ready) {
           actions.push(MultiAction::End(Side::Client));
         }
-        if !server_end_done && (!server_end_pending || server_end_retry_ready) {
+        if !server_end_done && (!server_end_pending || server_hold.end_retry_ready) {
           actions.push(MultiAction::End(Side::Server));
         }
       }
@@ -1132,7 +1177,22 @@ impl StreamSim {
             TraceKind::TimeJump(TimeJumpTrace::new(now, target)),
           ));
           now = target;
-          check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+          check_machines(
+            if client_end_done {
+              Ok(())
+            } else {
+              client.check()
+            },
+            if server_end_done {
+              Ok(())
+            } else {
+              server.check()
+            },
+            seed,
+            now,
+            steps,
+            &trace,
+          )?;
           continue;
         }
 
@@ -1148,10 +1208,12 @@ impl StreamSim {
           .values()
           .chain(s2c.values())
           .any(StreamChannel::has_pending_eof);
-        let signals_pending = c2s
-          .values()
-          .chain(s2c.values())
-          .any(StreamChannel::has_pending_signal);
+        let signals_pending = !client_waiting_signals.is_empty()
+          || !server_waiting_signals.is_empty()
+          || c2s
+            .values()
+            .chain(s2c.values())
+            .any(StreamChannel::has_pending_signal);
         let client_paused = s2c.values().any(StreamChannel::is_paused_blocking);
         let server_paused = c2s.values().any(StreamChannel::is_paused_blocking);
 
@@ -1213,13 +1275,29 @@ impl StreamSim {
           ));
         }
 
+        // Once, at the end, check whether either finished peer still advertises writable streams.
+        writable.clear();
+        client.writable_streams(&mut writable);
+        reject_post_done_output(Side::Client, !writable.is_empty(), seed, now, steps, &trace)?;
+        writable.clear();
+        server.writable_streams(&mut writable);
+        reject_post_done_output(Side::Server, !writable.is_empty(), seed, now, steps, &trace)?;
+
+        let open_streams = opened_streams
+          .iter()
+          .copied()
+          .filter(|&id| is_stream_open(id, &opened_streams, &c2s, &s2c))
+          .count();
+
         return Ok(
-          SimReport::new(now, steps, client_octets, server_octets, trace).with_observations(
-            client.digest(),
-            server.digest(),
-            client.marks(),
-            server.marks(),
-          ),
+          SimReport::new(now, steps, client_octets, server_octets, trace)
+            .with_open_streams(open_streams)
+            .with_observations(
+              client.digest(),
+              server.digest(),
+              client.marks(),
+              server.marks(),
+            ),
         );
       }
 
@@ -1238,36 +1316,18 @@ impl StreamSim {
       match actions[idx] {
         MultiAction::Run(Side::Client) => {
           client.run(C::Instant::from(now));
-          for chan in s2c.values_mut() {
-            chan.receiver_stalled = false;
-            chan.min_offer_needed = 0;
-          }
-          if client_end_pending {
-            client_end_retry_ready = true;
-          }
+          clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
           trace.push(TraceEvent::new(now, Some(Side::Client), TraceKind::Run));
         }
         MultiAction::Run(Side::Server) => {
           server.run(S::Instant::from(now));
-          for chan in c2s.values_mut() {
-            chan.receiver_stalled = false;
-            chan.min_offer_needed = 0;
-          }
-          if server_end_pending {
-            server_end_retry_ready = true;
-          }
+          clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
           trace.push(TraceEvent::new(now, Some(Side::Server), TraceKind::Run));
         }
         MultiAction::Program(Side::Client) => {
           let action = draw_program_action(&mut rng);
           client.program_step(C::Instant::from(now), action);
-          for chan in s2c.values_mut() {
-            chan.receiver_stalled = false;
-            chan.min_offer_needed = 0;
-          }
-          if client_end_pending {
-            client_end_retry_ready = true;
-          }
+          clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
           if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
             let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
             client_prog_paused_until = Some(now.saturating_add(pause));
@@ -1281,13 +1341,7 @@ impl StreamSim {
         MultiAction::Program(Side::Server) => {
           let action = draw_program_action(&mut rng);
           server.program_step(S::Instant::from(now), action);
-          for chan in c2s.values_mut() {
-            chan.receiver_stalled = false;
-            chan.min_offer_needed = 0;
-          }
-          if server_end_pending {
-            server_end_retry_ready = true;
-          }
+          clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
           if matches!(action, ProgramAction::Idle) && !config.max_read_pause.is_zero() {
             let pause = random_duration(&mut rng, Duration::from_nanos(1), config.max_read_pause);
             server_prog_paused_until = Some(now.saturating_add(pause));
@@ -1297,6 +1351,66 @@ impl StreamSim {
             Some(Side::Server),
             TraceKind::Program(ProgramTrace::new(action)),
           ));
+        }
+        MultiAction::DispatchSignal(Side::Client) => {
+          let action = client_waiting_signals
+            .pop_front()
+            .expect("waiting client signal exists");
+          match schedule_signal(
+            &mut rng,
+            now,
+            config,
+            Side::Client,
+            action,
+            &mut opened_streams,
+            &mut known_to_client,
+            &mut known_to_server,
+            &mut c2s,
+            &mut s2c,
+          ) {
+            SignalOutcome::Scheduled => {}
+            SignalOutcome::WaitingForOpenLimit => client_waiting_signals.push_front(action),
+            SignalOutcome::Invalid(detail) => {
+              return Err(SimError::with_detail(
+                SimErrorKind::InvalidProgress,
+                seed,
+                now,
+                steps,
+                format!("client {detail}"),
+                trace,
+              ));
+            }
+          }
+        }
+        MultiAction::DispatchSignal(Side::Server) => {
+          let action = server_waiting_signals
+            .pop_front()
+            .expect("waiting server signal exists");
+          match schedule_signal(
+            &mut rng,
+            now,
+            config,
+            Side::Server,
+            action,
+            &mut opened_streams,
+            &mut known_to_client,
+            &mut known_to_server,
+            &mut c2s,
+            &mut s2c,
+          ) {
+            SignalOutcome::Scheduled => {}
+            SignalOutcome::WaitingForOpenLimit => server_waiting_signals.push_front(action),
+            SignalOutcome::Invalid(detail) => {
+              return Err(SimError::with_detail(
+                SimErrorKind::InvalidProgress,
+                seed,
+                now,
+                steps,
+                format!("server {detail}"),
+                trace,
+              ));
+            }
+          }
         }
         MultiAction::Output(Side::Client, stream) => {
           let win_rem = c2s
@@ -1340,6 +1454,9 @@ impl StreamSim {
           } else {
             StreamFin::Open
           };
+          if sent > 0 || !matches!(left.need(), OutputNeed::Idle) {
+            clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
+          }
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
@@ -1388,6 +1505,9 @@ impl StreamSim {
           } else {
             StreamFin::Open
           };
+          if sent > 0 || !matches!(left.need(), OutputNeed::Idle) {
+            clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
+          }
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
@@ -1396,23 +1516,26 @@ impl StreamSim {
         }
         MultiAction::InputBytes(Side::Client, stream) => {
           known_to_client.insert(stream);
-          let chan = s2c.get_mut(&stream).expect("stream channel exists");
-          let max_offer = chan.ready.len().min(max_chunk_cap);
-          let min_offer = chan.min_offer_needed.max(1);
-          let offer_len = rng.range_usize(min_offer, max_offer);
-          for (dst, src) in input_buf[..offer_len]
-            .iter_mut()
-            .zip(chan.ready.iter().copied())
-          {
-            *dst = src;
-          }
-          let took: Took = client
-            .input(
-              C::Instant::from(now),
-              stream,
-              Input::Octets(&mut input_buf[..offer_len]),
-            )
-            .into();
+          let (offer_len, took) = {
+            let chan = s2c.get_mut(&stream).expect("stream channel exists");
+            let max_offer = chan.ready.len().min(max_chunk_cap);
+            let min_offer = chan.min_offer_needed.max(1);
+            let offer_len = rng.range_usize(min_offer, max_offer);
+            for (dst, src) in input_buf[..offer_len]
+              .iter_mut()
+              .zip(chan.ready.iter().copied())
+            {
+              *dst = src;
+            }
+            let took: Took = client
+              .input(
+                C::Instant::from(now),
+                stream,
+                Input::Octets(&mut input_buf[..offer_len]),
+              )
+              .into();
+            (offer_len, took)
+          };
           if took.taken() > offer_len {
             return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
@@ -1423,10 +1546,9 @@ impl StreamSim {
               trace,
             ));
           }
+          clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
+          let chan = s2c.get_mut(&stream).expect("stream channel exists");
           chan.ready.drain(..took.taken());
-          if took.taken() > 0 {
-            chan.min_offer_needed = 0;
-          }
           match took.need() {
             InputNeed::Ready => {
               if took.taken() == 0 {
@@ -1467,23 +1589,26 @@ impl StreamSim {
         }
         MultiAction::InputBytes(Side::Server, stream) => {
           known_to_server.insert(stream);
-          let chan = c2s.get_mut(&stream).expect("stream channel exists");
-          let max_offer = chan.ready.len().min(max_chunk_cap);
-          let min_offer = chan.min_offer_needed.max(1);
-          let offer_len = rng.range_usize(min_offer, max_offer);
-          for (dst, src) in input_buf[..offer_len]
-            .iter_mut()
-            .zip(chan.ready.iter().copied())
-          {
-            *dst = src;
-          }
-          let took: Took = server
-            .input(
-              S::Instant::from(now),
-              stream,
-              Input::Octets(&mut input_buf[..offer_len]),
-            )
-            .into();
+          let (offer_len, took) = {
+            let chan = c2s.get_mut(&stream).expect("stream channel exists");
+            let max_offer = chan.ready.len().min(max_chunk_cap);
+            let min_offer = chan.min_offer_needed.max(1);
+            let offer_len = rng.range_usize(min_offer, max_offer);
+            for (dst, src) in input_buf[..offer_len]
+              .iter_mut()
+              .zip(chan.ready.iter().copied())
+            {
+              *dst = src;
+            }
+            let took: Took = server
+              .input(
+                S::Instant::from(now),
+                stream,
+                Input::Octets(&mut input_buf[..offer_len]),
+              )
+              .into();
+            (offer_len, took)
+          };
           if took.taken() > offer_len {
             return Err(SimError::with_detail(
               SimErrorKind::InvalidProgress,
@@ -1494,10 +1619,9 @@ impl StreamSim {
               trace,
             ));
           }
+          clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
+          let chan = c2s.get_mut(&stream).expect("stream channel exists");
           chan.ready.drain(..took.taken());
-          if took.taken() > 0 {
-            chan.min_offer_needed = 0;
-          }
           match took.need() {
             InputNeed::Ready => {
               if took.taken() == 0 {
@@ -1538,7 +1662,6 @@ impl StreamSim {
         }
         MultiAction::InputEnd(Side::Client, stream) => {
           known_to_client.insert(stream);
-          let chan = s2c.get_mut(&stream).expect("stream channel exists");
           let took: Took = client
             .input(C::Instant::from(now), stream, Input::End)
             .into();
@@ -1552,6 +1675,8 @@ impl StreamSim {
               trace,
             ));
           }
+          clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
+          let chan = s2c.get_mut(&stream).expect("stream channel exists");
           chan.fin_delivered = true;
           match took.need() {
             InputNeed::Ready | InputNeed::Paused => {}
@@ -1565,7 +1690,6 @@ impl StreamSim {
         }
         MultiAction::InputEnd(Side::Server, stream) => {
           known_to_server.insert(stream);
-          let chan = c2s.get_mut(&stream).expect("stream channel exists");
           let took: Took = server
             .input(S::Instant::from(now), stream, Input::End)
             .into();
@@ -1579,6 +1703,8 @@ impl StreamSim {
               trace,
             ));
           }
+          clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
+          let chan = c2s.get_mut(&stream).expect("stream channel exists");
           chan.fin_delivered = true;
           match took.need() {
             InputNeed::Ready | InputNeed::Paused => {}
@@ -1592,12 +1718,16 @@ impl StreamSim {
         }
         MultiAction::DeliverReset(Side::Client, stream) => {
           known_to_client.insert(stream);
-          let chan = s2c.get_mut(&stream).expect("stream channel exists");
-          let code = chan.reset_scheduled.expect("reset scheduled").1;
-          chan.reset_delivered = true;
-          chan.clear_buffers();
+          let code = {
+            let chan = s2c.get_mut(&stream).expect("stream channel exists");
+            let code = chan.reset_scheduled.expect("reset scheduled").1;
+            chan.reset_delivered = true;
+            chan.clear_buffers();
+            code
+          };
           let signal = StreamSignal::new(stream, code);
           client.on_reset(C::Instant::from(now), signal);
+          clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
@@ -1606,12 +1736,16 @@ impl StreamSim {
         }
         MultiAction::DeliverReset(Side::Server, stream) => {
           known_to_server.insert(stream);
-          let chan = c2s.get_mut(&stream).expect("stream channel exists");
-          let code = chan.reset_scheduled.expect("reset scheduled").1;
-          chan.reset_delivered = true;
-          chan.clear_buffers();
+          let code = {
+            let chan = c2s.get_mut(&stream).expect("stream channel exists");
+            let code = chan.reset_scheduled.expect("reset scheduled").1;
+            chan.reset_delivered = true;
+            chan.clear_buffers();
+            code
+          };
           let signal = StreamSignal::new(stream, code);
           server.on_reset(S::Instant::from(now), signal);
+          clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
@@ -1620,11 +1754,15 @@ impl StreamSim {
         }
         MultiAction::DeliverStopSending(Side::Client, stream) => {
           known_to_client.insert(stream);
-          let chan = c2s.get_mut(&stream).expect("stream channel exists");
-          let code = chan.stop_scheduled.expect("stop scheduled").1;
-          chan.stop_delivered = true;
+          let code = {
+            let chan = c2s.get_mut(&stream).expect("stream channel exists");
+            let code = chan.stop_scheduled.expect("stop scheduled").1;
+            chan.stop_delivered = true;
+            code
+          };
           let signal = StreamSignal::new(stream, code);
           client.on_stop_sending(C::Instant::from(now), signal);
+          clear_stream_holds(&mut client_hold, client_end_pending, &mut s2c);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Client),
@@ -1633,11 +1771,15 @@ impl StreamSim {
         }
         MultiAction::DeliverStopSending(Side::Server, stream) => {
           known_to_server.insert(stream);
-          let chan = s2c.get_mut(&stream).expect("stream channel exists");
-          let code = chan.stop_scheduled.expect("stop scheduled").1;
-          chan.stop_delivered = true;
+          let code = {
+            let chan = s2c.get_mut(&stream).expect("stream channel exists");
+            let code = chan.stop_scheduled.expect("stop scheduled").1;
+            chan.stop_delivered = true;
+            code
+          };
           let signal = StreamSignal::new(stream, code);
           server.on_stop_sending(S::Instant::from(now), signal);
+          clear_stream_holds(&mut server_hold, server_end_pending, &mut c2s);
           trace.push(TraceEvent::new(
             now,
             Some(Side::Server),
@@ -1648,15 +1790,16 @@ impl StreamSim {
           let ended: Ended = client
             .end(C::Instant::from(now), C::End::from(EndReason::Orderly))
             .into();
+          clear_stream_holds(&mut client_hold, false, &mut s2c);
           match ended.status() {
             EndStatus::Done => {
               client_end_done = true;
               client_end_pending = false;
-              client_end_retry_ready = false;
+              client_hold.end_retry_ready = false;
             }
             EndStatus::Pending => {
               client_end_pending = true;
-              client_end_retry_ready = false;
+              client_hold.end_retry_ready = false;
             }
           }
           trace.push(TraceEvent::new(
@@ -1664,20 +1807,22 @@ impl StreamSim {
             Some(Side::Client),
             TraceKind::End(EndTrace::new(EndReason::Orderly, ended.status())),
           ));
+          check_machines(client.check(), Ok(()), seed, now, steps, &trace)?;
         }
         MultiAction::End(Side::Server) => {
           let ended: Ended = server
             .end(S::Instant::from(now), S::End::from(EndReason::Orderly))
             .into();
+          clear_stream_holds(&mut server_hold, false, &mut c2s);
           match ended.status() {
             EndStatus::Done => {
               server_end_done = true;
               server_end_pending = false;
-              server_end_retry_ready = false;
+              server_hold.end_retry_ready = false;
             }
             EndStatus::Pending => {
               server_end_pending = true;
-              server_end_retry_ready = false;
+              server_hold.end_retry_ready = false;
             }
           }
           trace.push(TraceEvent::new(
@@ -1685,12 +1830,44 @@ impl StreamSim {
             Some(Side::Server),
             TraceKind::End(EndTrace::new(EndReason::Orderly, ended.status())),
           ));
+          check_machines(Ok(()), server.check(), seed, now, steps, &trace)?;
         }
       }
 
-      check_machines(client.check(), server.check(), seed, now, steps, &trace)?;
+      check_machines(
+        if client_end_done {
+          Ok(())
+        } else {
+          client.check()
+        },
+        if server_end_done {
+          Ok(())
+        } else {
+          server.check()
+        },
+        seed,
+        now,
+        steps,
+        &trace,
+      )?;
     }
   }
+}
+
+fn signal_has_open_room(
+  from: Side,
+  action: StreamAction,
+  opened_streams: &BTreeSet<StreamId>,
+  open_count: usize,
+  config: &StreamConfig,
+) -> bool {
+  let stream = match action {
+    StreamAction::Reset(sig) | StreamAction::StopSending(sig) => sig.stream(),
+  };
+  if opened_streams.contains(&stream) || stream.initiator() != from {
+    return true;
+  }
+  config.max_open_streams.is_none_or(|lim| open_count < lim)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1705,13 +1882,13 @@ fn schedule_signal(
   known_to_server: &mut BTreeSet<StreamId>,
   c2s: &mut BTreeMap<StreamId, StreamChannel>,
   s2c: &mut BTreeMap<StreamId, StreamChannel>,
-) -> Result<(), &'static str> {
+) -> SignalOutcome {
   let at = now.saturating_add(random_duration(rng, config.min_delay, config.max_delay));
   match action {
     StreamAction::Reset(signal) => {
       let stream = signal.stream();
       if !stream.can_send(from) {
-        return Err("cannot reset a stream this side cannot send on");
+        return SignalOutcome::Invalid("cannot reset a stream this side cannot send on");
       }
       let known = match from {
         Side::Client => &mut *known_to_client,
@@ -1719,18 +1896,22 @@ fn schedule_signal(
       };
       if !opened_streams.contains(&stream) {
         if stream.initiator() != from {
-          return Err("cannot reset a peer-initiated stream that was never opened");
+          return SignalOutcome::Invalid(
+            "cannot reset a peer-initiated stream that was never opened",
+          );
         }
         if config
           .max_open_streams
           .is_some_and(|lim| open_stream_count_for(from, opened_streams, c2s, s2c) >= lim)
         {
-          return Err("reset exceeded max_open_streams limit");
+          return SignalOutcome::WaitingForOpenLimit;
         }
         opened_streams.insert(stream);
         known.insert(stream);
       } else if stream.initiator() != from && !known.contains(&stream) {
-        return Err("cannot reset a peer-initiated stream that was never opened");
+        return SignalOutcome::Invalid(
+          "cannot reset a peer-initiated stream that was never opened",
+        );
       }
 
       let map = match from {
@@ -1739,19 +1920,21 @@ fn schedule_signal(
       };
       let chan = map.entry(stream).or_insert_with(StreamChannel::new);
       if chan.sender_fin {
-        return Err("cannot reset a stream after sending FIN");
+        return SignalOutcome::Invalid("cannot reset a stream after sending FIN");
       }
       if chan.reset_scheduled.is_some() || chan.reset_delivered {
-        return Err("duplicate reset on stream");
+        return SignalOutcome::Invalid("duplicate reset on stream");
       }
       chan.clear_buffers();
       chan.reset_scheduled = Some((at, signal.code()));
-      Ok(())
+      SignalOutcome::Scheduled
     }
     StreamAction::StopSending(signal) => {
       let stream = signal.stream();
       if !stream.can_send(peer_side(from)) {
-        return Err("cannot send stop-sending on a stream this side cannot receive on");
+        return SignalOutcome::Invalid(
+          "cannot send stop-sending on a stream this side cannot receive on",
+        );
       }
       let known = match from {
         Side::Client => &mut *known_to_client,
@@ -1759,18 +1942,22 @@ fn schedule_signal(
       };
       if !opened_streams.contains(&stream) {
         if stream.initiator() != from {
-          return Err("cannot send stop-sending on a peer-initiated stream that was never opened");
+          return SignalOutcome::Invalid(
+            "cannot send stop-sending on a peer-initiated stream that was never opened",
+          );
         }
         if config
           .max_open_streams
           .is_some_and(|lim| open_stream_count_for(from, opened_streams, c2s, s2c) >= lim)
         {
-          return Err("stop-sending exceeded max_open_streams limit");
+          return SignalOutcome::WaitingForOpenLimit;
         }
         opened_streams.insert(stream);
         known.insert(stream);
       } else if stream.initiator() != from && !known.contains(&stream) {
-        return Err("cannot send stop-sending on a peer-initiated stream that was never opened");
+        return SignalOutcome::Invalid(
+          "cannot send stop-sending on a peer-initiated stream that was never opened",
+        );
       }
 
       let map = match from {
@@ -1779,15 +1966,15 @@ fn schedule_signal(
       };
       let chan = map.entry(stream).or_insert_with(StreamChannel::new);
       if chan.fin_delivered || chan.reset_delivered {
-        return Err("cannot send stop-sending on an already ended stream");
+        return SignalOutcome::Invalid("cannot send stop-sending on an already ended stream");
       }
       if chan.stop_scheduled.is_some() || chan.stop_delivered {
-        return Err("duplicate stop-sending on stream");
+        return SignalOutcome::Invalid("duplicate stop-sending on stream");
       }
       chan.receiver_closed = true;
       chan.clear_buffers();
       chan.stop_scheduled = Some((at, signal.code()));
-      Ok(())
+      SignalOutcome::Scheduled
     }
   }
 }
