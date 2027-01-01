@@ -5,12 +5,12 @@
 <h1>graphrpc</h1>
 
 <p>
-  <a href="https://github.com/graphrpc/graphrpc"><img alt="GitHub" src="https://img.shields.io/badge/github-graphrpc%2Fgraphrpc-8E7B96?style=flat&logo=github&logoColor=FADBE4&labelColor=665768" height="28"></a>
-  <a href="https://crates.io/crates/graphrpc"><img alt="Crates.io" src="https://img.shields.io/crates/v/graphrpc?style=flat&logo=rust&logoColor=FADBE4&label=crates.io&labelColor=665768&color=D198AE" height="28"></a>
-  <a href="https://docs.rs/graphrpc"><img alt="Docs.rs" src="https://img.shields.io/docsrs/graphrpc?style=flat&logo=docsdotrs&logoColor=FADBE4&label=docs.rs&labelColor=665768&color=8FA6C2" height="28"></a>
-  <a href="https://github.com/graphrpc/graphrpc/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/graphrpc/graphrpc/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=FADBE4&label=ci&labelColor=665768" height="28"></a>
-  <a href="https://app.codecov.io/gh/graphrpc/graphrpc"><img alt="Coverage" src="https://img.shields.io/codecov/c/github/graphrpc/graphrpc?style=flat&logo=codecov&logoColor=CBEAD9&label=coverage&labelColor=665768" height="28"></a>
-  <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-9E8D99?style=flat&labelColor=665768" height="28"></a>
+  <a href="https://github.com/graphrpc/graphrpc"><img alt="GitHub" src="https://img.shields.io/badge/github-graphrpc%2Fgraphrpc-8E7B96?style=flat&logo=github&logoColor=FADBE4&labelColor=665768" height="24"></a>
+  <a href="https://crates.io/crates/graphrpc"><img alt="Crates.io" src="https://img.shields.io/crates/v/graphrpc?style=flat&logo=rust&logoColor=FADBE4&label=crates.io&labelColor=665768&color=D198AE" height="24"></a>
+  <a href="https://docs.rs/graphrpc"><img alt="Docs.rs" src="https://img.shields.io/docsrs/graphrpc?style=flat&logo=docsdotrs&logoColor=FADBE4&label=docs.rs&labelColor=665768&color=8FA6C2" height="24"></a>
+  <a href="https://github.com/graphrpc/graphrpc/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/graphrpc/graphrpc/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=FADBE4&label=ci&labelColor=665768" height="24"></a>
+  <a href="https://app.codecov.io/gh/graphrpc/graphrpc"><img alt="Coverage" src="https://img.shields.io/codecov/c/github/graphrpc/graphrpc?style=flat&logo=codecov&logoColor=CBEAD9&label=coverage&labelColor=665768" height="24"></a>
+  <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-9E8D99?style=flat&labelColor=665768" height="24"></a>
 </p>
 
 **A schema-driven RPC protocol over GraphQL and GraphQLx schemas for Rust.**
