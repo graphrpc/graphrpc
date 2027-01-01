@@ -845,15 +845,32 @@ impl<P: Parts> CallTable<P> {
     }
   }
 
-  /// Every change of what a call keeps of the peer, and of what it has in its queue, goes through
-  /// here: the sums of all calls change together with the parts that this one has in them, and whoever
-  /// waits for that is told.
-  pub(crate) fn change<T>(&mut self, idx: usize, how: impl FnOnce(&mut Slot<P>) -> T) -> Option<T> {
+  /// Every change of what a call keeps of the peer goes through here: the sum of all calls changes
+  /// together with the part that this one has in it.
+  pub(crate) fn change_kept<T>(
+    &mut self,
+    idx: usize,
+    how: impl FnOnce(&mut Slot<P>) -> T,
+  ) -> Option<T> {
     let slot = self.slot_mut(idx)?;
-    let (kept, had) = (slot.kept(), slot.out.waiting());
+    let had = slot.kept();
     let done = how(slot);
-    let (keeps, has) = (slot.kept(), slot.out.waiting());
-    self.octets = self.octets.saturating_sub(kept).saturating_add(keeps);
+    let has = slot.kept();
+    self.octets = self.octets.saturating_sub(had).saturating_add(has);
+    Some(done)
+  }
+
+  /// Every change of what a call has in its queue goes through here, in the same way. Whoever waits for
+  /// less is told.
+  pub(crate) fn change_waiting<T>(
+    &mut self,
+    idx: usize,
+    how: impl FnOnce(&mut Slot<P>) -> T,
+  ) -> Option<T> {
+    let slot = self.slot_mut(idx)?;
+    let had = slot.out.waiting();
+    let done = how(slot);
+    let has = slot.out.waiting();
     self.waiting = self.waiting.saturating_sub(had).saturating_add(has);
     if has < had {
       self.tell_again(idx);
@@ -1139,14 +1156,18 @@ impl<P: Parts> CallTable<P> {
   }
 
   /// It stands there no more, wherever it stood.
+  #[inline]
   fn leave(&mut self, row: Row, idx: usize) {
+    if self.slot(idx).is_some_and(|slot| slot.link(row).is_in) {
+      self.unlink(row, idx);
+    }
+  }
+
+  fn unlink(&mut self, row: Row, idx: usize) {
     let Some(slot) = self.slot_mut(idx) else {
       return;
     };
-    let Link { prev, next, is_in } = *slot.link(row);
-    if !is_in {
-      return;
-    }
+    let Link { prev, next, .. } = *slot.link(row);
     *slot.link_mut(row) = Link::OUT;
     if prev == NONE {
       self.ends_mut(row).head = next;
@@ -1361,12 +1382,12 @@ impl<P: Parts> CallTable<P> {
       own.turns().leave(crate::Sender::Call(call));
     }
     self.sync_ready(idx);
-    self.change(idx, |slot| {
+    self.change_kept(idx, |slot| {
       slot.clear_owed(own);
       slot.kept_head = None;
       slot.line.clear_all(own);
-      slot.out.clear_all(own);
     });
+    self.change_waiting(idx, |slot| slot.out.clear_all(own));
 
     let (was_open, was_running) = self.slot(idx).map_or((false, false), |slot| {
       (!slot.state.is_over(), slot.handler_runs)
