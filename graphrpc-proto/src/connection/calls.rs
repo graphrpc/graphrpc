@@ -60,11 +60,13 @@ impl<P: Parts> Life<P> {
 
   /// Ends the send half of `idx`: drops its outgoing queue, leaves `Turns`, and clears `END`.
   pub(super) fn end_send_half(&mut self, idx: usize) {
-    if let Some(slot) = self.table.slot_mut(idx) {
+    self.table.forget_again(idx);
+    self.table.change(idx, |slot| {
       slot.send_closed = true;
       slot.out.clear_all(&mut self.own);
       slot.owes_end = false;
-    }
+    });
+    self.check_free();
     self.leave_turns(idx);
     self.table.sync_small(idx);
   }
@@ -284,6 +286,7 @@ impl<P: Parts> Life<P> {
     if self.stage == Stage::Open
       && self.theirs.is_none()
       && self.table.active_count() < self.peer_takes.calls as usize
+      && !self.table.is_full()
     {
       self.wants_free = false;
       self.events.free = true;
@@ -938,14 +941,19 @@ impl<P: Parts> Life<P> {
 
   /// Commits the first octet of the next frame of the item in front, for which there is room.
   fn begins_item(&mut self, idx: usize) -> Option<(Frame, usize)> {
-    let slot = self.table.slot_mut(idx)?;
-    let room = self.send_conn_room.min(slot.send_room);
-    let piece = slot.out.take_piece(&mut self.own, room)?;
+    let conn_room = self.send_conn_room;
+    let (piece, number) = self.table.change(idx, |slot| {
+      let room = conn_room.min(slot.send_room);
+      let piece = slot.out.take_piece(&mut self.own, room)?;
+      slot.send_room = slot.send_room.saturating_sub(piece.cost);
+      Some((piece, slot.number))
+    })??;
     let len = piece.end.saturating_sub(piece.start);
-    let frame = Frame::numbered(piece.kind, slot.number.raw(), Few::new(), len)?;
-
+    let frame = Frame::numbered(piece.kind, number.raw(), Few::new(), len)?;
     self.send_conn_room = self.send_conn_room.saturating_sub(piece.cost);
-    slot.send_room = slot.send_room.saturating_sub(piece.cost);
+    self.check_free();
+
+    let slot = self.table.slot_mut(idx)?;
     match piece.drained_end {
       OutEnd::None | OutEnd::Last => {}
       OutEnd::End => slot.owes_end = true,
@@ -957,7 +965,8 @@ impl<P: Parts> Life<P> {
       end: piece.end,
     });
 
-    if slot.need().is_some() {
+    let can_go_on = slot.need().is_some();
+    if can_go_on {
       self.table.sync_ready(idx);
     } else {
       self.leave_turns(idx);
@@ -1124,8 +1133,13 @@ impl<P: Parts> Life<P> {
       });
     }
 
-    if self.stage == Stage::Greeting || self.table.active_count() >= self.peer_takes.calls as usize
+    if self.stage == Stage::Greeting
+      || self.table.active_count() >= self.peer_takes.calls as usize
+      || self.table.is_full()
     {
+      if self.table.is_full() {
+        self.marks.set(Mark::OpenFull);
+      }
       self.wants_free = true;
       return Err(Back {
         why: Refused::Full,
@@ -1210,16 +1224,17 @@ impl<P: Parts> Life<P> {
       });
     }
 
-    // `slot.out` is freshly empty, so pushing into `first` never allocates or fails.
-    if let Some(slot) = self.table.slot_mut(idx) {
+    if request.as_ref().is_empty() {
+      self.marks.set(Mark::CallEmptyItem);
+    }
+    // The queue is empty, and its first item lies in place: this never asks for memory.
+    let pushed = self.table.change(idx, |slot| {
       slot.has_in_turns = true;
-      if request.as_ref().is_empty() {
-        self.marks.set(Mark::CallEmptyItem);
-      }
-      if let Err(back) = slot.out.push(&mut self.own, request, last) {
-        let _ = self.table.free_slot(idx, &mut self.own);
-        return Err(back);
-      }
+      slot.out.push(&mut self.own, request, last)
+    });
+    if let Some(Err(back)) = pushed {
+      let _ = self.table.free_slot(idx, &mut self.own);
+      return Err(back);
     }
 
     self.assigned = next_numbers;
@@ -1294,19 +1309,31 @@ impl<P: Parts> Life<P> {
       });
     }
 
+    if self.table.is_full_for(idx) {
+      self.marks.set(Mark::GiveFull);
+      return Err(Back {
+        why: Refused::Full,
+        octets,
+      });
+    }
+
     if enters && self.own.turns().enter(Sender::Call(call)).is_err() {
       return Err(Back {
         why: Refused::NoMemory,
         octets,
       });
     }
-    if let Some(slot) = self.table.slot_mut(idx) {
-      if let Err(back) = slot.out.push(&mut self.own, octets, last) {
-        if enters {
-          self.own.turns().leave(Sender::Call(call));
-        }
-        return Err(back);
+    let pushed = self
+      .table
+      .change(idx, |slot| slot.out.push(&mut self.own, octets, last));
+    if let Some(Err(back)) = pushed {
+      if enters {
+        self.own.turns().leave(Sender::Call(call));
       }
+      return Err(back);
+    }
+    self.table.forget_again(idx);
+    if let Some(slot) = self.table.slot_mut(idx) {
       slot.has_in_turns |= enters;
       slot.send_closed = last;
       if self.side == Side::Server {
@@ -1342,6 +1369,7 @@ impl<P: Parts> Life<P> {
         slot.out.set_end();
       }
     }
+    self.table.forget_again(idx);
     if enqueue {
       self.table.sync_small(idx);
     }
@@ -1449,6 +1477,7 @@ impl<P: Parts> Life<P> {
             slot.out.set_fail(owed);
           }
         }
+        self.table.forget_again(idx);
         if queue_empty {
           self.table.sync_small(idx);
         }

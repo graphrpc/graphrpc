@@ -47,6 +47,16 @@ pub struct Limits {
   /// The largest first item of a call, in octets. `HELLO` says it; for a server alone.
   pub request: u32,
 
+  /// So many octets of one call may wait to be sent. From there on
+  /// [`give`](crate::Connection::give) says [`Full`](crate::Refused::Full), until fewer do. Each item
+  /// counts 32 octets more than it has. At least 1.
+  ///
+  /// An item is taken whole as long as less than this waits, so one may go above.
+  pub given: u32,
+
+  /// The same for all calls together. [`open`](crate::Connection::open) says `Full` too.
+  pub given_of_all: u32,
+
   /// How long the peer has until its `HELLO` is whole. Then the connection ends with
   /// [`TIME`](crate::record::Code::TIME).
   pub hello: Duration,
@@ -93,6 +103,8 @@ impl Limits {
     room_of_all: 4_194_304,
     item: 16_777_216,
     request: 1_048_576,
+    given: 262_144,
+    given_of_all: 16_777_216,
     hello: Duration::from_secs(5),
     quiet: Duration::from_secs(25),
     answer: Duration::from_secs(10),
@@ -118,6 +130,8 @@ impl Limits {
       room_of_all: self.room_of_all.max(least.room_of_all),
       item: self.item.max(least.item),
       request: self.request.max(least.request),
+      given: self.given.max(1),
+      given_of_all: self.given_of_all.max(1),
       quiet: self.quiet.max(Self::LEAST_QUIET),
       ..self
     }

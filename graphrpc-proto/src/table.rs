@@ -14,7 +14,7 @@ use core::fmt;
 use std::vec::Vec;
 
 use crate::{
-  Event, NoMemory, Octets, Parts, Turns,
+  Event, Limits, NoMemory, Octets, Parts, Turns,
   call::{Answerer, Asker},
   connection::few::Few,
   frame::{Kind, MAX_BODY, Number},
@@ -35,6 +35,8 @@ enum Row {
   Small,
   /// The program has not been told yet what has happened to them.
   Events,
+  /// Their program was told `Full`, and only what all calls together have waiting is in the way.
+  Again,
 }
 
 /// The first and the last call of a [`Row`].
@@ -110,7 +112,7 @@ impl Call {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum Refused {
-  /// The peer's limit is reached, or its `HELLO` has not arrived yet.
+  /// The peer's limit is reached, its `HELLO` has not arrived yet, or too much waits to be sent.
   Full,
   /// The call, direction, or connection has ended.
   Over,
@@ -325,19 +327,31 @@ pub(crate) struct OutQueue<P: Parts> {
   first: Option<OutItem<P>>,
   rest: Table<OutItem<P>>,
   end: OutEnd,
+  /// What the items count that have not gone: each its octets, and [`EACH`] more until its last frame
+  /// has begun.
+  waiting: u64,
 }
+
+/// What an item counts beside its octets, so that empty ones are not free.
+const EACH: u64 = FRAME_OVERHEAD as u64;
 
 impl<P: Parts> OutQueue<P> {
   pub(crate) const fn new() -> Self {
     Self {
       first: None,
       rest: Table::new(),
+      waiting: 0,
       end: OutEnd::None,
     }
   }
 
   pub(crate) const fn is_empty(&self) -> bool {
     self.first.is_none()
+  }
+
+  /// What the octets count that were given and have not begun to go.
+  pub(crate) const fn waiting(&self) -> u64 {
+    self.waiting
   }
 
   /// Pushes an item onto the queue. Sets `OutEnd::Last` when `last` is true.
@@ -347,6 +361,7 @@ impl<P: Parts> OutQueue<P> {
     octets: Octets<P>,
     last: bool,
   ) -> Result<(), Back<P>> {
+    let counts = octets_of(octets.as_ref().len()).saturating_add(EACH);
     let item = OutItem { octets, sent: 0 };
     if self.first.is_none() {
       self.first = Some(item);
@@ -358,6 +373,7 @@ impl<P: Parts> OutQueue<P> {
     } else {
       self.rest.push(item);
     }
+    self.waiting = self.waiting.saturating_add(counts);
     if last {
       self.end = OutEnd::Last;
     }
@@ -412,6 +428,7 @@ impl<P: Parts> OutQueue<P> {
     let start = item.sent;
     let end = start.saturating_add(plan.len);
     let total = item.octets.as_ref().len();
+    self.waiting = self.waiting.saturating_sub(octets_of(plan.len));
     if end < total {
       item.sent = end;
       let octets = item.octets.clone();
@@ -424,6 +441,7 @@ impl<P: Parts> OutQueue<P> {
         drained_end: OutEnd::None,
       });
     }
+    self.waiting = self.waiting.saturating_sub(EACH);
     let popped = self.first.take()?;
     self.first = own.take_first(&mut self.rest);
     let drained_end = if self.first.is_none() {
@@ -444,6 +462,7 @@ impl<P: Parts> OutQueue<P> {
   /// Drops all queued items and any trailing `OutEnd::Fail` buffer, releasing the overflow table.
   pub(crate) fn clear_all(&mut self, own: &mut Own<P>) {
     self.first = None;
+    self.waiting = 0;
     let rest = core::mem::replace(&mut self.rest, Table::new());
     own.release_table(rest);
     if let OutEnd::Fail(fail) = core::mem::replace(&mut self.end, OutEnd::None) {
@@ -477,6 +496,17 @@ impl<P: Parts> OutQueue<P> {
         "an empty queue holds no trailing end mark",
       ));
     }
+    let items = self.first.iter().chain(self.rest.iter());
+    let waiting = items
+      .map(|item| octets_of(item.octets.as_ref().len().saturating_sub(item.sent)))
+      .fold(0, |sum: u64, octets| {
+        sum.saturating_add(octets).saturating_add(EACH)
+      });
+    if waiting != self.waiting {
+      return Err(crate::connection::Broken::new(
+        "what a queue counts is what waits in it",
+      ));
+    }
     Ok(())
   }
 
@@ -502,6 +532,10 @@ impl<P: Parts> OutQueue<P> {
       }
     }
   }
+}
+
+fn octets_of(len: usize) -> u64 {
+  u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 /// What the least frame costs that an item can go on with of which `rest` octets have not gone: all of
@@ -573,6 +607,8 @@ pub(crate) struct Slot<P: Parts> {
   pub(crate) has_in_turns: bool,
   /// Whether it counts among the calls that are ready.
   is_ready: bool,
+  /// The program was told `Full`, since of this call alone so much waits.
+  wants_again: bool,
 
   /// Remaining send room of this call (from peer's `HELLO` + incoming `ROOM`).
   pub(crate) send_room: u32,
@@ -598,6 +634,7 @@ pub(crate) struct Slot<P: Parts> {
 
   in_small: Link,
   in_events: Link,
+  in_again: Link,
 
   pub(crate) line: Line<P>,
   pub(crate) out: OutQueue<P>,
@@ -608,6 +645,7 @@ impl<P: Parts> Slot<P> {
     match row {
       Row::Small => &self.in_small,
       Row::Events => &self.in_events,
+      Row::Again => &self.in_again,
     }
   }
 
@@ -615,6 +653,7 @@ impl<P: Parts> Slot<P> {
     match row {
       Row::Small => &mut self.in_small,
       Row::Events => &mut self.in_events,
+      Row::Again => &mut self.in_again,
     }
   }
 
@@ -682,27 +721,37 @@ pub(crate) struct CallTable<P: Parts> {
   by_number: Table<(Number, u32)>,
   /// How many calls can write a frame of an item as soon as the connection has room for one.
   ready_count: usize,
+  /// What the queues of all calls count together.
+  waiting: u64,
+  /// So much may wait of one call, and so much of all, before the program is told `Full`.
+  most_of_one: u64,
+  most_of_all: u64,
   free_head: u32,
   active_count: usize,
   open_count: usize,
   running_handlers: usize,
   small: Ends,
   events: Ends,
+  again: Ends,
 }
 
 impl<P: Parts> CallTable<P> {
-  pub(crate) const fn new() -> Self {
+  pub(crate) fn new(limits: &Limits) -> Self {
     Self {
       slots: Vec::new(),
       slots_asked: 0,
       by_number: Table::new(),
       ready_count: 0,
+      waiting: 0,
+      most_of_one: u64::from(limits.given),
+      most_of_all: u64::from(limits.given_of_all),
       free_head: NONE,
       active_count: 0,
       open_count: 0,
       running_handlers: 0,
       small: Ends::EMPTY,
       events: Ends::EMPTY,
+      again: Ends::EMPTY,
     }
   }
 
@@ -751,6 +800,20 @@ impl<P: Parts> CallTable<P> {
       SlotEntry::Used(slot) => Some(slot),
       SlotEntry::Free { .. } => None,
     }
+  }
+
+  /// Every change of what a call has in its queue goes through here: the sum of all changes together
+  /// with the part that this call has in it, and whoever waits for that is told.
+  pub(crate) fn change<T>(&mut self, idx: usize, how: impl FnOnce(&mut Slot<P>) -> T) -> Option<T> {
+    let slot = self.slot_mut(idx)?;
+    let had = slot.out.waiting();
+    let done = how(slot);
+    let has = slot.out.waiting();
+    self.waiting = self.waiting.saturating_sub(had).saturating_add(has);
+    if has < had {
+      self.tell_again(idx);
+    }
+    Some(done)
   }
 
   pub(crate) fn call_at(&self, idx: usize) -> Option<Call> {
@@ -842,6 +905,7 @@ impl<P: Parts> CallTable<P> {
       has_answer: false,
       has_in_turns: false,
       is_ready: false,
+      wants_again: false,
       send_room: new.send_room,
       window: Window::new(new.recv_room),
       deadline: new.deadline,
@@ -855,6 +919,7 @@ impl<P: Parts> CallTable<P> {
       stopped_code: None,
       in_small: Link::OUT,
       in_events: Link::OUT,
+      in_again: Link::OUT,
       line: Line::new(),
       out: OutQueue::new(),
     };
@@ -976,6 +1041,7 @@ impl<P: Parts> CallTable<P> {
     match row {
       Row::Small => &self.small,
       Row::Events => &self.events,
+      Row::Again => &self.again,
     }
   }
 
@@ -983,6 +1049,7 @@ impl<P: Parts> CallTable<P> {
     match row {
       Row::Small => &mut self.small,
       Row::Events => &mut self.events,
+      Row::Again => &mut self.again,
     }
   }
 
@@ -1055,6 +1122,73 @@ impl<P: Parts> CallTable<P> {
       self.enter(Row::Small, idx);
     } else {
       self.leave(Row::Small, idx);
+    }
+  }
+
+  // ---- who was told `Full`
+
+  #[cfg(test)]
+  pub(crate) const fn waiting(&self) -> u64 {
+    self.waiting
+  }
+
+  /// Whether so much of all calls waits that nothing more is taken.
+  pub(crate) const fn is_full(&self) -> bool {
+    self.waiting >= self.most_of_all
+  }
+
+  /// Whether no item is taken now for this call. Its program is told then when one is.
+  pub(crate) fn is_full_for(&mut self, idx: usize) -> bool {
+    let (is_full, most) = (self.is_full(), self.most_of_one);
+    let Some(slot) = self.slot_mut(idx) else {
+      return false;
+    };
+    let is_full_alone = slot.out.waiting() >= most;
+    if !is_full_alone && !is_full {
+      return false;
+    }
+    self.forget_again(idx);
+    self.wants_again(idx, is_full_alone);
+    true
+  }
+
+  fn wants_again(&mut self, idx: usize, alone: bool) {
+    if alone {
+      if let Some(slot) = self.slot_mut(idx) {
+        slot.wants_again = true;
+      }
+    } else {
+      self.enter(Row::Again, idx);
+    }
+  }
+
+  /// Less waits of this call than before, and less of all: everybody is told who waited for that.
+  fn tell_again(&mut self, idx: usize) {
+    let most = self.most_of_one;
+    if let Some(slot) = self.slot_mut(idx)
+      && slot.wants_again
+      && slot.out.waiting() < most
+    {
+      slot.wants_again = false;
+      self.enter(Row::Again, idx);
+    }
+    while !self.is_full()
+      && let Some(idx) = self.first_in(Row::Again)
+    {
+      self.leave(Row::Again, idx);
+      self.raise_event(idx, EVT_AGAIN);
+    }
+  }
+
+  /// Its program does not wait any more: it has given an item, or nothing more will go.
+  pub(crate) fn forget_again(&mut self, idx: usize) {
+    if let Some(slot) = self.slot_mut(idx) {
+      slot.wants_again = false;
+      let is_told = slot.events & EVT_AGAIN != 0;
+      self.leave(Row::Again, idx);
+      if is_told {
+        self.withdraw_event(idx, EVT_AGAIN);
+      }
     }
   }
 
@@ -1148,6 +1282,7 @@ impl<P: Parts> CallTable<P> {
     };
     self.leave(Row::Small, idx);
     self.leave(Row::Events, idx);
+    self.forget_again(idx);
 
     if let Some(slot) = self.slot_mut(idx)
       && core::mem::take(&mut slot.has_in_turns)
@@ -1155,12 +1290,12 @@ impl<P: Parts> CallTable<P> {
       own.turns().leave(crate::Sender::Call(call));
     }
     self.sync_ready(idx);
-    if let Some(slot) = self.slot_mut(idx) {
+    self.change(idx, |slot| {
       slot.clear_owed(own);
       slot.kept_head = None;
       slot.line.clear_all(own);
       slot.out.clear_all(own);
-    }
+    });
 
     let (was_open, was_running) = self.slot(idx).map_or((false, false), |slot| {
       (!slot.state.is_over(), slot.handler_runs)
@@ -1216,6 +1351,8 @@ impl<P: Parts> CallTable<P> {
     let mut small_marked = 0usize;
     let mut event_marked = 0usize;
     let mut ready_marked = 0usize;
+    let mut again_marked = 0usize;
+    let mut waiting = 0u64;
 
     for (idx, entry) in self.slots.iter().enumerate() {
       let SlotEntry::Used(slot) = entry else {
@@ -1233,6 +1370,21 @@ impl<P: Parts> CallTable<P> {
       }
       if slot.in_events.is_in {
         event_marked = event_marked.saturating_add(1);
+      }
+      again_marked = again_marked.saturating_add(usize::from(slot.in_again.is_in));
+      waiting = waiting.saturating_add(slot.out.waiting());
+      let waits = slot.wants_again || slot.in_again.is_in;
+      if waits && (slot.send_closed || slot.events & EVT_AGAIN != 0) {
+        return Err(crate::connection::Broken::new(
+          "nobody waits to give who has given all, or who was told that he may",
+        ));
+      }
+      if slot.wants_again && slot.out.waiting() < self.most_of_one
+        || slot.in_again.is_in && !self.is_full()
+      {
+        return Err(crate::connection::Broken::new(
+          "nobody waits to give where an item would be taken",
+        ));
       }
       if slot.in_small.is_in != slot.owes_any() {
         return Err(crate::connection::Broken::new(
@@ -1347,6 +1499,12 @@ impl<P: Parts> CallTable<P> {
       ));
     }
 
+    if waiting != self.waiting {
+      return Err(crate::connection::Broken::new(
+        "what all queues count together is what each of them counts",
+      ));
+    }
+    self.check_row(Row::Again, again_marked)?;
     self.check_row(Row::Small, small_marked)?;
     self.check_row(Row::Events, event_marked)
   }
@@ -1414,6 +1572,7 @@ impl<P: Parts> CallTable<P> {
       digest.flag(slot.opened_given);
       digest.flag(slot.has_answer);
       digest.flag(slot.has_in_turns);
+      digest.flag(slot.wants_again);
       digest.number(u64::from(slot.send_room));
       slot.window.digest(digest);
       digest.moment(began, slot.deadline);
@@ -1433,7 +1592,7 @@ impl<P: Parts> CallTable<P> {
     }
 
     // By the numbers of the calls: which place one has depends on the machine.
-    for row in [Row::Small, Row::Events] {
+    for row in [Row::Small, Row::Events, Row::Again] {
       let mut cur = self.first_in(row);
       while let Some(slot) = cur.and_then(|idx| self.slot(idx)) {
         digest.number(slot.number.get());

@@ -69,6 +69,8 @@ marks! {
   CallRequestCut: "an answer ended before its request was whole",
   TurnPassedOver: "a sender was named that could not go",
   TurnsHeld: "nobody was named though one could go",
+  GiveFull: "give said Full",
+  OpenFull: "open said Full, since too much waits to be sent",
 }
 
 #[cfg(any(feature = "simulation", test))]

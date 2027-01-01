@@ -269,7 +269,7 @@ impl<P: Parts> Life<P> {
       highest_taken: Number::CONNECTION,
       answered: Number::CONNECTION,
       wants_free: false,
-      table: CallTable::new(),
+      table: CallTable::new(&limits),
       writing_octets: None,
       is_held: false,
       pongs: Pongs::new(),

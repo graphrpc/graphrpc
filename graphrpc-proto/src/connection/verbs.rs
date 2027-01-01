@@ -25,7 +25,8 @@ impl<F: Form, P: Parts> Connection<Client, F, P> {
   /// [`Refused::NotSaid`](crate::Refused::NotSaid) for unbuilt or forbidden head words,
   /// [`Refused::Over`](crate::Refused::Over) behind an `AWAY` or end,
   /// [`Refused::Full`](crate::Refused::Full) before the server's `HELLO` or at its `calls` limit
-  /// (after which [`Event::Free`](crate::Event::Free) follows when a call can be opened again),
+  /// or while [`Limits::given_of_all`](crate::Limits::given_of_all) waits to be sent (after which
+  /// [`Event::Free`](crate::Event::Free) follows when a call can be opened again),
   /// [`Refused::TooLong`](crate::Refused::TooLong) above `request` or `16,384` octets for the head,
   /// [`Refused::NoNumbers`](crate::Refused::NoNumbers) behind `2^62 - 2`, or
   /// [`Refused::NoMemory`](crate::Refused::NoMemory) without changing state.
@@ -73,8 +74,13 @@ impl<R: Role, F: Form, P: Parts> Connection<R, F, P> {
   /// # Errors
   ///
   /// Hands `octets` back in [`Back`] with [`Refused::Over`](crate::Refused::Over),
-  /// [`Refused::TooLong`](crate::Refused::TooLong), or
-  /// [`Refused::NoMemory`](crate::Refused::NoMemory) without changing state.
+  /// [`Refused::TooLong`](crate::Refused::TooLong), [`Refused::Full`](crate::Refused::Full), or
+  /// [`Refused::NoMemory`](crate::Refused::NoMemory). Nothing of the item is kept then, and the call
+  /// has not begun by it.
+  ///
+  /// `Full` says that [`Limits::given`](crate::Limits::given) octets of this call wait to be sent, or
+  /// [`Limits::given_of_all`](crate::Limits::given_of_all) of all. [`Event::Again`](crate::Event::Again)
+  /// follows when that is over, unless this direction ends before.
   pub fn give(&mut self, call: Call, octets: Octets<P>, last: bool) -> Result<(), Back<P>> {
     let result = self.life.give(call, octets, last);
     self.settle();
