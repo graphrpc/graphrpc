@@ -1,6 +1,6 @@
 <div align="center">
 
-<img alt="graphrpc" src="https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.png" height="140">
+<img alt="graphrpc" src="https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.webp" height="140">
 
 <h1>graphrpc</h1>
 
