@@ -11,8 +11,9 @@ use crate::{
   },
   memory::{Buffer, Own},
   options::Said,
+  queue::NEED_OF_ANY,
   record::{AwayWords, Code, Hello, List, RecordError, Takes},
-  table::{CallTable, NEED_OF_ANY},
+  table::CallTable,
   window::Window,
 };
 

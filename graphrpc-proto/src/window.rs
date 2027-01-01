@@ -11,7 +11,7 @@
   clippy::unwrap_used
 )]
 
-use crate::{record::Code, table::FRAME_OVERHEAD};
+use crate::{queue::FRAME_OVERHEAD, record::Code};
 
 /// The room of one direction, of the size that the `HELLO` of this side has said.
 ///

@@ -8,11 +8,9 @@ use crate::{
   frame::{Header, Kind, MAX_BODY, Number, NumberOrder, Side, Stop},
   line::LineEnd,
   memory::Buffer,
+  queue::{OutEnd, need_of},
   record::{Code, Failure, Head, RecordError, Root, What, WriteError, read_end},
-  table::{
-    CallState, EVT_ENOUGH, EVT_OPENED, EVT_SOMETHING, EVT_STOPPED, NewSlot, OutEnd, OwedFail, Slot,
-    need_of,
-  },
+  table::{CallState, EVT_ENOUGH, EVT_OPENED, EVT_SOMETHING, EVT_STOPPED, NewSlot, OwedFail, Slot},
 };
 
 use super::{
