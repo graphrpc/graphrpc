@@ -1399,7 +1399,7 @@ impl<P: Parts> Life<P> {
       }
     }
     if enqueue {
-      self.table.enqueue_small(idx);
+      self.table.sync_small(idx);
     }
   }
 
@@ -1430,7 +1430,7 @@ impl<P: Parts> Life<P> {
             if let Some(slot) = self.table.slot_mut(idx) {
               slot.owes_stop = Some(code);
             }
-            self.table.enqueue_small(idx);
+            self.table.sync_small(idx);
           }
           CallState::Answerer(Answerer::Over) => {
             self.end_recv_half(idx, true);
@@ -1506,7 +1506,7 @@ impl<P: Parts> Life<P> {
           }
         }
         if queue_empty {
-          self.table.enqueue_small(idx);
+          self.table.sync_small(idx);
         }
       }
     }

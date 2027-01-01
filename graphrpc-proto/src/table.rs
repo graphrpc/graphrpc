@@ -26,6 +26,46 @@ use crate::{
 /// Sentinel for an absent intrusive-list index.
 const NONE: u32 = u32::MAX;
 
+/// The rows in which calls stand, each in the order in which they came. Standing in one takes no
+/// memory: the links lie in the place of the call.
+#[derive(Clone, Copy)]
+enum Row {
+  /// They owe small frames.
+  Small,
+  /// The program has not been told yet what has happened to them.
+  Events,
+}
+
+/// The first and the last call of a [`Row`].
+#[derive(Clone, Copy)]
+struct Ends {
+  head: u32,
+  tail: u32,
+}
+
+impl Ends {
+  const EMPTY: Self = Self {
+    head: NONE,
+    tail: NONE,
+  };
+}
+
+/// The neighbours of a call in a [`Row`], if it stands there.
+#[derive(Clone, Copy)]
+struct Link {
+  prev: u32,
+  next: u32,
+  is_in: bool,
+}
+
+impl Link {
+  const OUT: Self = Self {
+    prev: NONE,
+    next: NONE,
+    is_in: false,
+  };
+}
+
 /// The least piece of a multi-frame item that a sender writes.
 const LEAST_PIECE: usize = 1_024;
 
@@ -546,19 +586,28 @@ pub(crate) struct Slot<P: Parts> {
   pub(crate) enough_code: Option<Code>,
   pub(crate) stopped_code: Option<Code>,
 
-  /// Intrusive list links for `small_list` and `event_list`.
-  small_prev: u32,
-  small_next: u32,
-  in_small: bool,
-  event_prev: u32,
-  event_next: u32,
-  in_events: bool,
+  in_small: Link,
+  in_events: Link,
 
   pub(crate) line: Line<P>,
   pub(crate) out: OutQueue<P>,
 }
 
 impl<P: Parts> Slot<P> {
+  const fn link(&self, row: Row) -> &Link {
+    match row {
+      Row::Small => &self.in_small,
+      Row::Events => &self.in_events,
+    }
+  }
+
+  const fn link_mut(&mut self, row: Row) -> &mut Link {
+    match row {
+      Row::Small => &mut self.in_small,
+      Row::Events => &mut self.in_events,
+    }
+  }
+
   pub(crate) const fn owes_any(&self) -> bool {
     self.owes_open.is_some()
       || self.owes_stop.is_some()
@@ -626,10 +675,8 @@ pub(crate) struct CallTable<P: Parts> {
   active_count: usize,
   open_count: usize,
   running_handlers: usize,
-  small_head: u32,
-  small_tail: u32,
-  event_head: u32,
-  event_tail: u32,
+  small: Ends,
+  events: Ends,
 }
 
 impl<P: Parts> CallTable<P> {
@@ -643,10 +690,8 @@ impl<P: Parts> CallTable<P> {
       active_count: 0,
       open_count: 0,
       running_handlers: 0,
-      small_head: NONE,
-      small_tail: NONE,
-      event_head: NONE,
-      event_tail: NONE,
+      small: Ends::EMPTY,
+      events: Ends::EMPTY,
     }
   }
 
@@ -797,12 +842,8 @@ impl<P: Parts> CallTable<P> {
       events: 0,
       enough_code: None,
       stopped_code: None,
-      small_prev: NONE,
-      small_next: NONE,
-      in_small: false,
-      event_prev: NONE,
-      event_next: NONE,
-      in_events: false,
+      in_small: Link::OUT,
+      in_events: Link::OUT,
       line: Line::new(),
       out: OutQueue::new(),
     };
@@ -830,7 +871,7 @@ impl<P: Parts> CallTable<P> {
       self.open_count = self.open_count.saturating_add(1);
     }
     if has_open_frame {
-      self.enqueue_small(idx);
+      self.enter(Row::Small, idx);
     }
     Ok((idx, Call::new(number, idx_u32)))
   }
@@ -892,72 +933,95 @@ impl<P: Parts> CallTable<P> {
     }
   }
 
-  // ---- intrusive small-frame list
+  // ---- the rows
 
-  pub(crate) fn first_small(&self) -> Option<usize> {
-    (self.small_head != NONE).then_some(self.small_head as usize)
+  const fn ends(&self, row: Row) -> &Ends {
+    match row {
+      Row::Small => &self.small,
+      Row::Events => &self.events,
+    }
   }
 
-  pub(crate) fn enqueue_small(&mut self, idx: usize) {
-    let Ok(idx_u32) = u32::try_from(idx) else {
+  const fn ends_mut(&mut self, row: Row) -> &mut Ends {
+    match row {
+      Row::Small => &mut self.small,
+      Row::Events => &mut self.events,
+    }
+  }
+
+  const fn first_in(&self, row: Row) -> Option<usize> {
+    let head = self.ends(row).head;
+    if head == NONE {
+      None
+    } else {
+      Some(head as usize)
+    }
+  }
+
+  /// A call stands at the end of a row from here on, unless it stands there already.
+  fn enter(&mut self, row: Row, idx: usize) {
+    let Ok(place) = u32::try_from(idx) else {
       return;
     };
-    let tail = self.small_tail;
+    let tail = self.ends(row).tail;
+    let Some(link) = self.slot_mut(idx).map(|slot| slot.link_mut(row)) else {
+      return;
+    };
+    if link.is_in {
+      return;
+    }
+    *link = Link {
+      prev: tail,
+      next: NONE,
+      is_in: true,
+    };
+    if tail == NONE {
+      self.ends_mut(row).head = place;
+    } else if let Some(prev) = self.slot_mut(tail as usize) {
+      prev.link_mut(row).next = place;
+    }
+    self.ends_mut(row).tail = place;
+  }
+
+  /// It stands there no more, wherever it stood.
+  fn leave(&mut self, row: Row, idx: usize) {
     let Some(slot) = self.slot_mut(idx) else {
       return;
     };
-    if slot.in_small {
+    let Link { prev, next, is_in } = *slot.link(row);
+    if !is_in {
       return;
     }
-    slot.small_prev = tail;
-    slot.small_next = NONE;
-    slot.in_small = true;
-    if tail == NONE {
-      self.small_head = idx_u32;
-    } else if let Some(prev) = self.slot_mut(tail as usize) {
-      prev.small_next = idx_u32;
-    }
-    self.small_tail = idx_u32;
-  }
-
-  pub(crate) fn dequeue_small(&mut self, idx: usize) {
-    let (prev, next) = {
-      let Some(slot) = self.slot_mut(idx) else {
-        return;
-      };
-      if !slot.in_small {
-        return;
-      }
-      let prev = slot.small_prev;
-      let next = slot.small_next;
-      slot.small_prev = NONE;
-      slot.small_next = NONE;
-      slot.in_small = false;
-      (prev, next)
-    };
+    *slot.link_mut(row) = Link::OUT;
     if prev == NONE {
-      self.small_head = next;
-    } else if let Some(p) = self.slot_mut(prev as usize) {
-      p.small_next = next;
+      self.ends_mut(row).head = next;
+    } else if let Some(prev) = self.slot_mut(prev as usize) {
+      prev.link_mut(row).next = next;
     }
     if next == NONE {
-      self.small_tail = prev;
-    } else if let Some(n) = self.slot_mut(next as usize) {
-      n.small_prev = prev;
+      self.ends_mut(row).tail = prev;
+    } else if let Some(next) = self.slot_mut(next as usize) {
+      next.link_mut(row).prev = prev;
     }
   }
 
-  /// Syncs a slot's presence in `small_list` with whether it currently owes any small frame.
+  // ---- small frames
+
+  pub(crate) const fn first_small(&self) -> Option<usize> {
+    self.first_in(Row::Small)
+  }
+
+  /// A call stands in the row of those that owe a small frame when it owes one, and only then.
   pub(crate) fn sync_small(&mut self, idx: usize) {
     let owes = self.slot(idx).is_some_and(Slot::owes_any);
     if owes {
-      self.enqueue_small(idx);
+      self.enter(Row::Small, idx);
     } else {
-      self.dequeue_small(idx);
+      self.leave(Row::Small, idx);
     }
   }
 
-  // ---- intrusive event list
+  // ---- events
 
   pub(crate) fn raise_event(&mut self, idx: usize, bit: u8) {
     let Some(slot) = self.slot_mut(idx) else {
@@ -967,7 +1031,7 @@ impl<P: Parts> CallTable<P> {
       return;
     }
     slot.events |= bit;
-    self.enqueue_event(idx);
+    self.enter(Row::Events, idx);
   }
 
   /// Takes back an event that was not given out. Says whether it was there.
@@ -978,7 +1042,7 @@ impl<P: Parts> CallTable<P> {
     let was_there = slot.events & bit != 0;
     slot.events &= !bit;
     if slot.events == 0 {
-      self.dequeue_event(idx);
+      self.leave(Row::Events, idx);
     }
     was_there
   }
@@ -989,69 +1053,19 @@ impl<P: Parts> CallTable<P> {
       slot.enough_code = None;
       slot.stopped_code = None;
     }
-    self.dequeue_event(idx);
-  }
-
-  fn enqueue_event(&mut self, idx: usize) {
-    let Ok(idx_u32) = u32::try_from(idx) else {
-      return;
-    };
-    let tail = self.event_tail;
-    let Some(slot) = self.slot_mut(idx) else {
-      return;
-    };
-    if slot.in_events {
-      return;
-    }
-    slot.event_prev = tail;
-    slot.event_next = NONE;
-    slot.in_events = true;
-    if tail == NONE {
-      self.event_head = idx_u32;
-    } else if let Some(prev) = self.slot_mut(tail as usize) {
-      prev.event_next = idx_u32;
-    }
-    self.event_tail = idx_u32;
-  }
-
-  fn dequeue_event(&mut self, idx: usize) {
-    let (prev, next) = {
-      let Some(slot) = self.slot_mut(idx) else {
-        return;
-      };
-      if !slot.in_events {
-        return;
-      }
-      let prev = slot.event_prev;
-      let next = slot.event_next;
-      slot.event_prev = NONE;
-      slot.event_next = NONE;
-      slot.in_events = false;
-      (prev, next)
-    };
-    if prev == NONE {
-      self.event_head = next;
-    } else if let Some(p) = self.slot_mut(prev as usize) {
-      p.event_next = next;
-    }
-    if next == NONE {
-      self.event_tail = prev;
-    } else if let Some(n) = self.slot_mut(next as usize) {
-      n.event_prev = prev;
-    }
+    self.leave(Row::Events, idx);
   }
 
   /// Pops the next call event in FIFO-call, fixed-bit order, returning `(slot_idx, Event)`.
   pub(crate) fn poll_event(&mut self) -> Option<(usize, Event)> {
-    while self.event_head != NONE {
-      let idx = self.event_head as usize;
+    while let Some(idx) = self.first_in(Row::Events) {
       let Some(call) = self.call_at(idx) else {
-        self.dequeue_event(idx);
+        self.leave(Row::Events, idx);
         continue;
       };
       let (event, empty) = {
         let Some(slot) = self.slot_mut(idx) else {
-          self.dequeue_event(idx);
+          self.leave(Row::Events, idx);
           continue;
         };
         let event = if slot.events & EVT_OPENED != 0 {
@@ -1078,7 +1092,7 @@ impl<P: Parts> CallTable<P> {
         (event, slot.events == 0)
       };
       if empty {
-        self.dequeue_event(idx);
+        self.leave(Row::Events, idx);
       }
       if let Some(event) = event {
         return Some((idx, event));
@@ -1095,8 +1109,8 @@ impl<P: Parts> CallTable<P> {
     let Some(call) = self.call_at(idx) else {
       return false;
     };
-    self.dequeue_small(idx);
-    self.dequeue_event(idx);
+    self.leave(Row::Small, idx);
+    self.leave(Row::Events, idx);
 
     if let Some(slot) = self.slot_mut(idx)
       && core::mem::take(&mut slot.has_in_turns)
@@ -1177,18 +1191,18 @@ impl<P: Parts> CallTable<P> {
       if slot.handler_runs {
         running = running.saturating_add(1);
       }
-      if slot.in_small {
+      if slot.in_small.is_in {
         small_marked = small_marked.saturating_add(1);
       }
-      if slot.in_events {
+      if slot.in_events.is_in {
         event_marked = event_marked.saturating_add(1);
       }
-      if slot.in_small != slot.owes_any() {
+      if slot.in_small.is_in != slot.owes_any() {
         return Err(crate::connection::Broken::new(
           "every call in the small-frame row owes a small frame, and vice versa",
         ));
       }
-      if slot.in_events != (slot.events != 0) {
+      if slot.in_events.is_in != (slot.events != 0) {
         return Err(crate::connection::Broken::new(
           "every call in the event row has an event, and vice versa",
         ));
@@ -1282,48 +1296,37 @@ impl<P: Parts> CallTable<P> {
       ));
     }
 
-    self.check_list(self.small_head, self.small_tail, small_marked, true)?;
-    self.check_list(self.event_head, self.event_tail, event_marked, false)?;
-    Ok(())
+    self.check_row(Row::Small, small_marked)?;
+    self.check_row(Row::Events, event_marked)
   }
 
   #[cfg(any(feature = "simulation", test))]
-  fn check_list(
-    &self,
-    head: u32,
-    tail: u32,
-    expected: usize,
-    is_small: bool,
-  ) -> Result<(), crate::connection::Broken> {
-    let mut cur = head;
+  fn check_row(&self, row: Row, expected: usize) -> Result<(), crate::connection::Broken> {
+    let mut cur = self.ends(row).head;
     let mut prev = NONE;
     let mut count = 0usize;
     while cur != NONE {
       if count > expected {
-        return Err(crate::connection::Broken::new("intrusive list has a cycle"));
+        return Err(crate::connection::Broken::new("a row has no cycle"));
       }
       let Some(slot) = self.slot(cur as usize) else {
         return Err(crate::connection::Broken::new(
-          "intrusive list points to a freed slot",
+          "no row leads to a place that is free",
         ));
       };
-      let (in_list, s_prev, s_next) = if is_small {
-        (slot.in_small, slot.small_prev, slot.small_next)
-      } else {
-        (slot.in_events, slot.event_prev, slot.event_next)
-      };
-      if !in_list || s_prev != prev {
+      let link = slot.link(row);
+      if !link.is_in || link.prev != prev {
         return Err(crate::connection::Broken::new(
-          "intrusive list links are consistent",
+          "the links of a row lead back as they lead on",
         ));
       }
       prev = cur;
-      cur = s_next;
+      cur = link.next;
       count = count.saturating_add(1);
     }
-    if prev != tail || count != expected {
+    if prev != self.ends(row).tail || count != expected {
       return Err(crate::connection::Broken::new(
-        "intrusive list tail and length match marked slots",
+        "a row ends with its last call, and holds all that are marked",
       ));
     }
     Ok(())
@@ -1378,26 +1381,15 @@ impl<P: Parts> CallTable<P> {
       slot.out.digest(digest);
     }
 
-    // Small-frame and event list orders, by call number (not by slot index).
-    let mut cur = self.small_head;
-    while cur != NONE {
-      if let Some(slot) = self.slot(cur as usize) {
+    // By the numbers of the calls: which place one has depends on the machine.
+    for row in [Row::Small, Row::Events] {
+      let mut cur = self.first_in(row);
+      while let Some(slot) = cur.and_then(|idx| self.slot(idx)) {
         digest.number(slot.number.get());
-        cur = slot.small_next;
-      } else {
-        break;
+        let next = slot.link(row).next;
+        cur = (next != NONE).then_some(next as usize);
       }
+      digest.number(0);
     }
-    digest.number(0);
-    let mut cur = self.event_head;
-    while cur != NONE {
-      if let Some(slot) = self.slot(cur as usize) {
-        digest.number(slot.number.get());
-        cur = slot.event_next;
-      } else {
-        break;
-      }
-    }
-    digest.number(0);
   }
 }
