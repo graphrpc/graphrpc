@@ -49,6 +49,8 @@ mod table;
 mod time;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod turns;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod window;
 
 #[cfg(all(
   feature = "simulation",

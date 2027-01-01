@@ -25,6 +25,7 @@ mod life;
 mod marks;
 mod owed;
 mod reader;
+mod room;
 mod silence;
 mod verbs;
 mod writer;

@@ -21,6 +21,7 @@ use crate::{
   line::Line,
   memory::{Buffer, Own, Table},
   record::{Code, Failure},
+  window::Window,
 };
 
 /// Sentinel for an absent intrusive-list index.
@@ -534,6 +535,14 @@ impl CallState {
       Self::Asker(Asker::Over) | Self::Answerer(Answerer::Over)
     )
   }
+
+  /// Whether items of the peer are still taken.
+  pub(crate) const fn hears(self) -> bool {
+    matches!(
+      self,
+      Self::Asker(Asker::Asking | Asker::Waiting) | Self::Answerer(Answerer::Asked)
+    )
+  }
 }
 
 /// One occupied call place.
@@ -567,8 +576,9 @@ pub(crate) struct Slot<P: Parts> {
 
   /// Remaining send room of this call (from peer's `HELLO` + incoming `ROOM`).
   pub(crate) send_room: u32,
-  /// Remaining receive room of this call (from our `HELLO`).
-  pub(crate) recv_room: u32,
+  /// The room of this call towards this side (from our `HELLO`). It is closed as soon as the last
+  /// frame of the peer has begun to come, or nothing of it is taken any more.
+  pub(crate) window: Window,
   /// Call deadline, if any.
   pub(crate) deadline: Option<P::Instant>,
 
@@ -610,6 +620,7 @@ impl<P: Parts> Slot<P> {
 
   pub(crate) const fn owes_any(&self) -> bool {
     self.owes_open.is_some()
+      || self.window.is_due()
       || self.owes_stop.is_some()
       || self.owes_end
       || self.owes_fail.is_some()
@@ -832,7 +843,7 @@ impl<P: Parts> CallTable<P> {
       has_in_turns: false,
       is_ready: false,
       send_room: new.send_room,
-      recv_room: new.recv_room,
+      window: Window::new(new.recv_room),
       deadline: new.deadline,
       kept_head: new.kept_head,
       owes_open: new.owes_open,
@@ -876,7 +887,8 @@ impl<P: Parts> CallTable<P> {
     Ok((idx, Call::new(number, idx_u32)))
   }
 
-  /// Moves a slot's state and updates `open_count`.
+  /// Moves a slot's state and updates `open_count`. Where nothing of the peer is taken any more, the
+  /// room of the call ends.
   pub(crate) fn set_state(&mut self, idx: usize, next: CallState) {
     let Some(slot) = self.slot_mut(idx) else {
       return;
@@ -888,6 +900,31 @@ impl<P: Parts> CallTable<P> {
       self.open_count = self.open_count.saturating_sub(1);
     } else if !was_open && now_open {
       self.open_count = self.open_count.saturating_add(1);
+    }
+    if !next.hears() {
+      self.close_window(idx);
+    }
+  }
+
+  /// The peer needs no more room for this call. A `ROOM` that waits has no use.
+  pub(crate) fn close_window(&mut self, idx: usize) {
+    if let Some(slot) = self.slot_mut(idx) {
+      let was_due = slot.window.is_due();
+      slot.window.close();
+      if was_due {
+        self.sync_small(idx);
+      }
+    }
+  }
+
+  /// What frames of this call have cost is free again.
+  pub(crate) fn give_room_back(&mut self, idx: usize, cost: u32) {
+    if cost > 0
+      && self
+        .slot_mut(idx)
+        .is_some_and(|slot| slot.window.back(cost))
+    {
+      self.sync_small(idx);
     }
   }
 
@@ -1238,6 +1275,20 @@ impl<P: Parts> CallTable<P> {
           "behind over no event waits for a call",
         ));
       }
+      let is_closed = slot.window.is_closed();
+      if !is_closed && !slot.window.adds_up(slot.line.held()) {
+        return Err(crate::connection::Broken::new(
+          "the room of a call that is counted is the room that is held",
+        ));
+      }
+      let hears = slot.state.hears() && !slot.over_called;
+      // Of the last frame the head is there, and not yet all.
+      let is_last = is_closed && slot.line.is_growing();
+      if hears == is_closed && !is_last {
+        return Err(crate::connection::Broken::new(
+          "a call has room as long as items of it are taken, and no longer",
+        ));
+      }
       slot.line.check()?;
       slot.out.check()?;
       let can_free = if is_server {
@@ -1364,7 +1415,7 @@ impl<P: Parts> CallTable<P> {
       digest.flag(slot.has_answer);
       digest.flag(slot.has_in_turns);
       digest.number(u64::from(slot.send_room));
-      digest.number(u64::from(slot.recv_room));
+      slot.window.digest(digest);
       digest.moment(began, slot.deadline);
       digest.octets(slot.kept_head.as_ref().map_or(&[], AsRef::as_ref));
       digest.octets(slot.owes_open.as_ref().map_or(&[], AsRef::as_ref));

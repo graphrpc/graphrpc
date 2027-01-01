@@ -13,6 +13,7 @@ use crate::{
   options::Said,
   record::{AwayWords, Code, Hello, List, RecordError, Takes},
   table::{CallTable, NEED_OF_ANY},
+  window::Window,
 };
 
 #[cfg(any(feature = "simulation", test))]
@@ -22,6 +23,7 @@ use super::{
   marks::{Mark, Marks},
   owed::{Patience, Pongs, Refusals, Why},
   reader::{Body, Come, Keep},
+  room::room_frame,
   silence::Silence,
   writer::Frame,
 };
@@ -98,6 +100,7 @@ pub(super) enum Next {
   Away,
   Pong,
   Ping,
+  Room,
   Refusal,
   CallSmall(usize),
   Item,
@@ -181,8 +184,8 @@ pub(super) struct Life<P: Parts> {
 
   /// Connection-wide send room (from peer's `HELLO` + incoming `ROOM(0)`).
   pub(super) send_conn_room: u32,
-  /// Connection-wide receive room (from our `HELLO`).
-  pub(super) recv_conn_room: u32,
+  /// The room of the connection towards this side (from our `HELLO`).
+  pub(super) window: Window,
 
   /// Wire-highest client call number (at server: opened by peer; at client: whose `OPEN` began).
   pub(super) calls: Numbers,
@@ -260,7 +263,7 @@ impl<P: Parts> Life<P> {
       peer_takes,
       theirs: None,
       send_conn_room: peer_takes.room_of_all,
-      recv_conn_room: limits.room_of_all,
+      window: Window::new(limits.room_of_all),
       calls: Numbers::new(Side::Client),
       assigned: Numbers::new(Side::Client),
       highest_taken: Number::CONNECTION,
@@ -383,6 +386,10 @@ impl<P: Parts> Life<P> {
   /// Both `HELLO`s are there, and what comes is read.
   pub(super) const fn is_open(&self) -> bool {
     matches!(self.stage, Stage::Open | Stage::Leaving)
+  }
+
+  pub(super) const fn is_leaving(&self) -> bool {
+    matches!(self.stage, Stage::Leaving)
   }
 
   pub(super) const fn has_running_handlers(&self) -> bool {
@@ -750,9 +757,7 @@ impl<P: Parts> Life<P> {
 
       // No call of this side hears the topic: a `STOP` may have been on its way.
       Kind::EventPiece | Kind::Event => {
-        if kind == Kind::EventPiece && length < LEAST {
-          self.useless()?;
-        }
+        self.counts(kind, length)?;
         Ok(Judgement::Pass)
       }
       Kind::Topic => Ok(Judgement::Read),
@@ -1020,6 +1025,9 @@ impl<P: Parts> Life<P> {
     if self.silence.ping().is_some() {
       return Some(Next::Ping);
     }
+    if self.owes_room() {
+      return Some(Next::Room);
+    }
 
     // One and one, as long as there are both. So neither waits for ever behind the other, however many
     // calls the peer opens that are refused.
@@ -1069,6 +1077,7 @@ impl<P: Parts> Life<P> {
         small.push(&self.silence.ping()?.payload());
         Frame::new(Kind::Ping, small, 0)
       }
+      Next::Room => room_frame(Number::CONNECTION, self.window.granted()),
       Next::Refusal => {
         let refusal = self.refusals.first()?;
         let mut body = [0; super::writer::SMALL];
@@ -1097,6 +1106,7 @@ impl<P: Parts> Life<P> {
       }
       Next::Pong => self.pongs.take_first(),
       Next::Ping => self.silence.ping_begins(),
+      Next::Room => self.window.room_begins(),
       Next::Refusal => {
         self.refusal_went = true;
         self.refusals.take_first();
@@ -1329,6 +1339,10 @@ impl<P: Parts> Life<P> {
         "what the connection has taken is what its buffers and tables have asked for",
       ),
       (
+        self.window.adds_up(0),
+        "the room of the connection is open or owed, and nobody holds any",
+      ),
+      (
         is_writing || self.writing_octets.is_none(),
         "no writing octets handle stays behind once no frame is writing",
       ),
@@ -1470,7 +1484,7 @@ impl<P: Parts> Life<P> {
     }
 
     digest.number(u64::from(self.send_conn_room));
-    digest.number(u64::from(self.recv_conn_room));
+    self.window.digest(digest);
     digest.number(self.calls.highest_or_zero().get());
     digest.number(self.assigned.highest_or_zero().get());
     digest.number(self.highest_taken.get());

@@ -5,22 +5,23 @@ use core::time::Duration;
 use crate::{
   Back, Call, Failed, Instant, NoMemory, Octets, Parts, Refused, Sender, Taken, Turns, When,
   call::{self, Answerer, Asker, Does},
-  frame::{Header, Kind, MAX_BODY, Number, NumberOrder, Room, Side, Stop},
+  frame::{Header, Kind, MAX_BODY, Number, NumberOrder, Side, Stop},
   line::LineEnd,
   memory::Buffer,
   record::{Code, Failure, Head, RecordError, Root, What, WriteError, read_end},
   table::{
-    CallState, EVT_ENOUGH, EVT_OPENED, EVT_SOMETHING, EVT_STOPPED, FRAME_OVERHEAD, NewSlot, OutEnd,
-    OwedFail, Slot, need_of,
+    CallState, EVT_ENOUGH, EVT_OPENED, EVT_SOMETHING, EVT_STOPPED, NewSlot, OutEnd, OwedFail, Slot,
+    need_of,
   },
 };
 
 use super::{
   few::Few,
-  life::{Judgement, LEAST, Life, ONE_WAY, STEP, Stage, WritingOctets, number_of},
+  life::{Judgement, Life, ONE_WAY, STEP, Stage, WritingOctets, number_of},
   marks::Mark,
   owed::{Refusal, Why},
   reader::Body,
+  room::room_frame,
   writer::{Frame, SMALL},
 };
 
@@ -52,14 +53,6 @@ impl<P: Parts> EndCall<P> {
       },
     }
   }
-}
-
-/// What is left of a room when a frame of an item has come whose body has so many octets.
-fn left_behind(room: u32, length: u32) -> Result<u32, Code> {
-  let cost = length.checked_add(FRAME_OVERHEAD);
-  cost
-    .and_then(|cost| room.checked_sub(cost))
-    .ok_or(Code::PROTOCOL)
 }
 
 impl<P: Parts> Life<P> {
@@ -428,7 +421,7 @@ impl<P: Parts> Life<P> {
   ///
   /// Behind `over` nobody reads the request any more. What comes of it is dropped like a frame for a
   /// call that is over, though the end of the answer may still have to go.
-  fn step(&self, idx: usize, kind: Kind) -> Option<(CallState, Does)> {
+  pub(super) fn step(&self, idx: usize, kind: Kind) -> Option<(CallState, Does)> {
     let slot = self.table.slot(idx)?;
     let (next, does) = match slot.state {
       CallState::Asker(state) => {
@@ -480,15 +473,11 @@ impl<P: Parts> Life<P> {
       Does::Protocol => Err(Code::PROTOCOL),
 
       Does::Take | Does::TakeLast => {
-        self.spend_conn_recv_room(length)?;
-        self.spend_call_recv_room(idx, length)?;
-        if kind == Kind::ItemPiece && length < LEAST {
-          self.useless()?;
-        }
-
+        self.counts(kind, length)?;
         let Some(slot) = self.table.slot_mut(idx) else {
           return Ok(Judgement::Pass);
         };
+        let cost = slot.window.spend(length)?;
         slot.has_answer = self.side == Side::Client;
         let most = if self.side == Side::Server && !slot.request_done {
           self.limits.request as usize
@@ -513,6 +502,13 @@ impl<P: Parts> Life<P> {
           self.marks.set(Mark::CallItemNoMem);
           self.end_call_item_no_memory(idx);
           return Ok(Judgement::Pass);
+        }
+
+        if does == Does::TakeLast {
+          self.table.close_window(idx);
+        } else {
+          let back = slot.line.hold(cost);
+          self.table.give_room_back(idx, back);
         }
         Ok(Judgement::Item)
       }
@@ -544,30 +540,13 @@ impl<P: Parts> Life<P> {
   fn judge_dropped(&mut self, kind: Kind, length: u32) -> Result<Judgement, Code> {
     match kind {
       Kind::ItemPiece | Kind::Item | Kind::ItemLast => {
-        self.spend_conn_recv_room(length)?;
-        if kind == Kind::ItemPiece && length < LEAST {
-          self.useless()?;
-        }
+        self.counts(kind, length)?;
         Ok(Judgement::Pass)
       }
       Kind::Stop | Kind::Room => Ok(Judgement::Read),
       Kind::End | Kind::Fail => Ok(Judgement::Pass),
       _ => Err(Code::PROTOCOL),
     }
-  }
-
-  /// A frame of an item whose body has so many octets takes room of the connection.
-  fn spend_conn_recv_room(&mut self, length: u32) -> Result<(), Code> {
-    self.recv_conn_room = left_behind(self.recv_conn_room, length)?;
-    Ok(())
-  }
-
-  /// And of its call.
-  fn spend_call_recv_room(&mut self, idx: usize, length: u32) -> Result<(), Code> {
-    if let Some(slot) = self.table.slot_mut(idx) {
-      slot.recv_room = left_behind(slot.recv_room, length)?;
-    }
-    Ok(())
   }
 
   /// Streams newly arrived octets of an item frame into the call's growing item.
@@ -823,52 +802,11 @@ impl<P: Parts> Life<P> {
     Ok(())
   }
 
-  /// Finishes an incoming `ROOM` frame (connection-wide or for a call).
-  pub(super) fn room_has_come(&mut self, number: Number, body: &[u8]) -> Result<(), Code> {
-    let room = Room::read(body).map_err(|_| Code::PROTOCOL)?;
-    let add = room.octets().get();
-    if add < LEAST {
-      self.useless()?;
-    }
-    if number.is_connection() {
-      self.send_conn_room = self.send_conn_room.checked_add(add).ok_or(Code::PROTOCOL)?;
-      self.is_held = false;
-      return Ok(());
-    }
-    let Some(idx) = self.table.find_number(number) else {
-      return Ok(());
-    };
-    match self.step(idx, Kind::Room) {
-      Some((_, Does::More)) => self.give_send_room(idx, add),
-      Some((_, Does::Protocol)) => Err(Code::PROTOCOL),
-      _ => Ok(()),
-    }
-  }
-
-  /// The peer takes so many octets more of this call, which may now have its turn.
-  fn give_send_room(&mut self, idx: usize, add: u32) -> Result<(), Code> {
-    let call = self.table.call_at(idx);
-    let (Some(slot), Some(call)) = (self.table.slot_mut(idx), call) else {
-      return Ok(());
-    };
-    slot.send_room = slot.send_room.checked_add(add).ok_or(Code::PROTOCOL)?;
-    if !slot.has_in_turns && slot.need().is_some() {
-      if self.own.turns().enter(Sender::Call(call)).is_err() {
-        self.end_call_item_no_memory(idx);
-        return Ok(());
-      }
-      slot.has_in_turns = true;
-    }
-    self.is_held = false;
-    self.table.sync_ready(idx);
-    Ok(())
-  }
-
   fn end_call_too_long(&mut self, idx: usize) {
     self.end_call(idx, EndCall::of_machine(self.side, Code::TOO_LONG));
   }
 
-  fn end_call_item_no_memory(&mut self, idx: usize) {
+  pub(super) fn end_call_item_no_memory(&mut self, idx: usize) {
     let has_begun = self.table.slot(idx).is_some_and(|slot| slot.has_begun);
     let code = match self.side {
       Side::Server if !has_begun => Code::BUSY,
@@ -881,7 +819,7 @@ impl<P: Parts> Life<P> {
 
   /// Previews the highest-priority owed small frame of `idx` without taking anything.
   ///
-  /// Order within one call: `OPEN`, then `STOP`, `END` or `FAIL`.
+  /// Order within one call: `OPEN`, then `ROOM`, then `STOP`, `END` or `FAIL`.
   pub(super) fn call_small_frame(&self, idx: usize) -> Option<Frame> {
     let slot = self.table.slot(idx)?;
     let raw = slot.number.raw();
@@ -889,6 +827,9 @@ impl<P: Parts> Life<P> {
 
     if let Some(open) = &slot.owes_open {
       return Frame::numbered(Kind::Open, raw, small, open.as_ref().len());
+    }
+    if slot.window.is_due() {
+      return room_frame(slot.number, slot.window.granted());
     }
     if let Some(code) = slot.owes_stop {
       let mut body = [0u8; Stop::MAX_LEN];
@@ -926,6 +867,8 @@ impl<P: Parts> Life<P> {
         // Its first item may go from here on.
         self.is_held = false;
         self.table.sync_ready(idx);
+      } else if slot.window.is_due() {
+        slot.window.room_begins();
       } else if slot.owes_stop.is_some() {
         slot.owes_stop = None;
       } else if slot.owes_end {
@@ -1296,10 +1239,11 @@ impl<P: Parts> Life<P> {
     let Some(idx) = self.table.resolve(call) else {
       return Taken::Nothing;
     };
-    let taken = match self.table.slot_mut(idx) {
+    let (taken, back) = match self.table.slot_mut(idx) {
       Some(slot) => slot.line.take(&mut self.own),
       None => return Taken::Nothing,
     };
+    self.table.give_room_back(idx, back);
     // A caller that has the end of its call may have forgotten it, and hears nothing more of it.
     if self.side == Side::Client && matches!(taken, Taken::End | Taken::Failed(_)) {
       self.table.clear_events(idx);
@@ -1525,6 +1469,7 @@ impl<P: Parts> Life<P> {
       }
       None => return,
     };
+    self.table.close_window(idx);
     self.table.clear_events(idx);
     if needs_internal {
       self.marks.set(Mark::CallOverInternal);
