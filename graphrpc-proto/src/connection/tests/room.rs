@@ -505,6 +505,10 @@ fn everybody_who_waits_for_the_sum_is_told_whoever_s_octets_went() {
     .conn
     .give(calls[0], bytes(&[1; 4_000]), false)
     .unwrap();
+  // Each empty call may always give one item; the second item hits the shared sum.
+  for &call in &calls[1..] {
+    server.conn.give(call, bytes(b"first"), false).unwrap();
+  }
   for &call in &calls {
     let back = server.conn.give(call, bytes(b"small"), false).unwrap_err();
     assert_eq!(back.why, Refused::Full);
@@ -520,6 +524,7 @@ fn everybody_who_waits_for_the_sum_is_told_whoever_s_octets_went() {
     .conn
     .give(calls[0], bytes(&[1; 4_000]), false)
     .unwrap();
+  server.conn.give(calls[1], bytes(b"first"), false).unwrap();
   let _ = server
     .conn
     .give(calls[1], bytes(b"small"), false)
@@ -557,18 +562,29 @@ fn nobody_is_told_again_who_can_give_nothing_more() {
 }
 
 #[test]
-fn full_keeps_nothing_and_begins_nothing() {
-  let (mut client, mut server) = pair(QUIET_CLIENT, giving(100, 200));
+fn refused_give_keeps_nothing_and_begins_nothing() {
+  let mut client_limits = QUIET_CLIENT;
+  client_limits.item = LEAST;
+  let (mut client, mut server) = pair(client_limits, giving(100, 200));
   let (_, call) = subscribed(&mut client, &mut server);
   server.conn.give(call, bytes(&[1; 400]), false).unwrap();
+  let before = server.conn.life.table.waiting();
+  let back = server.conn.give(call, bytes(b"small"), false).unwrap_err();
+  assert_eq!(
+    (back.why, back.octets.as_ref()),
+    (Refused::Full, &b"small"[..])
+  );
+  assert_eq!(server.conn.life.table.waiting(), before);
+
   client
     .conn
     .open(at(0), &query_head(1, None), bytes(b"ask"), true)
     .unwrap();
   server.hears(at(0), &client.says(at(0)));
   let other = opened(&mut server);
-  let back = server.conn.give(other, bytes(b"small"), true).unwrap_err();
-  assert_eq!(back.why, Refused::Full);
+  let too_long = bytes(&vec![2; LEAST as usize + 1]);
+  let back = server.conn.give(other, too_long, true).unwrap_err();
+  assert_eq!(back.why, Refused::TooLong);
   server
     .conn
     .fail(other, &Failure::new(Code::BUSY), When::Now);
@@ -1060,6 +1076,92 @@ fn over_before_request_end_sends_stop_done_so_caller_reads_whole_answer() {
   assert!(over_said);
   assert_eq!(given, 10);
   assert_eq!(taken, 10);
+  client.conn.check().unwrap();
+  server.conn.check().unwrap();
+}
+
+#[test]
+fn sixty_four_unread_subscriptions_do_not_block_a_query_answer() {
+  let (mut client, mut server) = pair(Limits::CLIENT, Limits::SERVER);
+  let exchange = |client: &mut Tried<Client>, server: &mut Tried<Server>, now: Duration| loop {
+    let c_out = client.says(now);
+    let s_out = server.says(now);
+    if c_out.is_empty() && s_out.is_empty() {
+      break;
+    }
+    if !c_out.is_empty() {
+      server.hears(now, &c_out);
+    }
+    if !s_out.is_empty() {
+      client.hears(now, &s_out);
+    }
+  };
+
+  let mut subs = Vec::with_capacity(64);
+  for _ in 0..64 {
+    let (_, s_call) = subscribed(&mut client, &mut server);
+    subs.push(s_call);
+  }
+  let chunk = bytes(&vec![3; 16_384]);
+  for &sub in &subs {
+    loop {
+      match server.conn.give(sub, chunk.clone(), false) {
+        Ok(()) => exchange(&mut client, &mut server, Duration::ZERO),
+        Err(back) => {
+          assert_eq!(back.why, Refused::Full);
+          break;
+        }
+      }
+    }
+  }
+  assert!(
+    server.conn.life.table.waiting() >= u64::from(Limits::SERVER.given_of_all),
+    "sum should be at or above given_of_all: {}",
+    server.conn.life.table.waiting()
+  );
+  let _ = (client.events(), server.events());
+
+  // At 1 s a query arrives beside the 64 unread subscriptions and must be answered at once.
+  let c_query = client
+    .conn
+    .open(at(1), &query_head(1, Some(20_000)), bytes(b"ask"), true)
+    .unwrap();
+  exchange(&mut client, &mut server, at(1));
+  let s_query = opened(&mut server);
+  server
+    .conn
+    .give(s_query, bytes(&[5; 100]), true)
+    .expect("empty call must accept one item even while given_of_all is full");
+  exchange(&mut client, &mut server, at(1));
+  match client.conn.take(c_query) {
+    Taken::Item(item) => assert_eq!(item.as_ref(), &[5; 100]),
+    other => panic!("expected query answer item, got {other:?}"),
+  }
+  assert_eq!(client.conn.take(c_query), Taken::End);
+
+  // A call told `Full` on its second item is told `Again` when its own queue empties, even while
+  // the sum across all calls is still full.
+  let (c_stream, s_stream) = subscribed(&mut client, &mut server);
+  let _ = (client.events(), server.events());
+  server
+    .conn
+    .give(s_stream, bytes(&[6; 100]), false)
+    .expect("first item on empty queue succeeds");
+  let back = server
+    .conn
+    .give(s_stream, bytes(&[6; 100]), false)
+    .unwrap_err();
+  assert_eq!(back.why, Refused::Full);
+  exchange(&mut client, &mut server, at(1));
+  assert!(server.conn.life.table.waiting() >= u64::from(Limits::SERVER.given_of_all));
+  assert_eq!(server.events(), [Event::Again(s_stream)]);
+  assert!(matches!(client.conn.take(c_stream), Taken::Item(_)));
+  server.conn.give(s_stream, bytes(&[6; 100]), true).unwrap();
+  exchange(&mut client, &mut server, at(1));
+  assert!(matches!(client.conn.take(c_stream), Taken::Item(_)));
+  assert_eq!(client.conn.take(c_stream), Taken::End);
+
+  server.conn.over(s_stream);
   client.conn.check().unwrap();
   server.conn.check().unwrap();
 }

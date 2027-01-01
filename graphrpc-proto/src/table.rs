@@ -964,13 +964,16 @@ impl<P: Parts> CallTable<P> {
   }
 
   /// Whether no item is taken now for this call. Its program is told then when one is.
+  ///
+  /// A call of which nothing waits may always give one item, whatever the sum of all calls is;
+  /// the sum decides about the second one.
   pub(crate) fn is_full_for(&mut self, idx: usize) -> bool {
     let (is_full, most) = (self.is_full(), self.most_of_one);
     let Some(slot) = self.slot_mut(idx) else {
       return false;
     };
     let is_full_alone = slot.out.waiting() >= most;
-    if !is_full_alone && !is_full {
+    if slot.out.is_empty() || !is_full_alone && !is_full {
       return false;
     }
     self.forget_again(idx);
@@ -997,6 +1000,14 @@ impl<P: Parts> CallTable<P> {
     {
       slot.wants_again = false;
       self.enter(Row::Again, idx);
+    }
+    // It may give one again when its own queue is empty, whatever all the others have.
+    if let Some(slot) = self.slot(idx)
+      && slot.in_again.is_in
+      && slot.out.is_empty()
+    {
+      self.leave(Row::Again, idx);
+      self.raise_event(idx, EVT_AGAIN);
     }
     while !self.is_full()
       && let Some(idx) = self.first_in(Row::Again)
@@ -1216,7 +1227,7 @@ impl<P: Parts> CallTable<P> {
         ));
       }
       if slot.wants_again && slot.out.waiting() < self.most_of_one
-        || slot.in_again.is_in && !self.is_full()
+        || slot.in_again.is_in && (slot.out.is_empty() || !self.is_full())
       {
         return Err(crate::connection::Broken::new(
           "nobody waits to give where an item would be taken",

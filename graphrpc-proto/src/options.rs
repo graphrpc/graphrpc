@@ -66,6 +66,10 @@ pub struct Limits {
   pub given: u32,
 
   /// The same for all calls together. [`open`](crate::Connection::open) says `Full` too.
+  ///
+  /// A call of which nothing waits may always give one item, whatever waits of the others; this
+  /// sum decides from its second item on, so what waits across all calls is at most this sum and
+  /// one item for each call.
   pub given_of_all: u32,
 
   /// How long the peer has until its `HELLO` is whole. Then the connection ends with
