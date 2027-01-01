@@ -36,6 +36,9 @@ pub struct Limits {
   pub calls: u32,
 
   /// The room of a new call towards this side, in octets. `HELLO` says it.
+  ///
+  /// The least reading rate that keeps a call alive is a sixteenth of the receiver's `room` in the
+  /// sender's [`slow`](Self::slow).
   pub room: u32,
 
   /// The room of the whole connection towards this side, in octets. `HELLO` says it.
@@ -90,6 +93,9 @@ pub struct Limits {
   ///
   /// It is so for a call that has no time of its own, such as a subscription. Every other one waits
   /// until its time is over.
+  ///
+  /// The least rate that goes on is a sixteenth of the receiver's [`room`](Self::room) in the
+  /// sender's `slow`.
   pub slow: Duration,
 
   /// How long a call may run at a server when the caller says no shorter time. `None`: no limit.

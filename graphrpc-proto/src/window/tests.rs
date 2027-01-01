@@ -88,3 +88,40 @@ fn the_largest_size_adds_up() {
   assert!(window.back(cost));
   assert!(window.adds_up(0));
 }
+
+#[test]
+fn room_goes_at_a_sixteenth_once_less_than_a_least_frame_is_open() {
+  use crate::queue::NEED_OF_ANY;
+
+  let sixteenth = SIZE / 16;
+  assert_eq!(sixteenth, 4_096);
+
+  // With at least `NEED_OF_ANY` still open, a sixteenth is not enough for a `ROOM`.
+  let mut window = Window::new(SIZE);
+  let spent = window.spend(SIZE - NEED_OF_ANY - 32).unwrap();
+  assert_eq!(window.open(), NEED_OF_ANY);
+  assert!(!window.back(sixteenth));
+  assert!(!window.is_due());
+  assert!(window.adds_up(spent - sixteenth));
+
+  // Once less than `NEED_OF_ANY` is open, a `ROOM` goes as soon as a sixteenth is owed.
+  let mut window = Window::new(SIZE);
+  let spent = window.spend(SIZE - (NEED_OF_ANY - 1) - 32).unwrap();
+  assert_eq!(window.open(), NEED_OF_ANY - 1);
+  assert!(!window.back(sixteenth - 1));
+  assert!(!window.is_due());
+  assert!(window.adds_up(spent - (sixteenth - 1)));
+
+  assert!(window.back(1));
+  assert_eq!(
+    (window.granted(), window.open()),
+    (sixteenth, NEED_OF_ANY - 1 + sixteenth)
+  );
+  assert!(window.adds_up(spent - sixteenth));
+
+  // Once room is open again, the step is back to half a window.
+  window.room_begins();
+  assert!(!window.back(sixteenth));
+  assert!(!window.is_due());
+  assert!(window.adds_up(spent - 2 * sixteenth));
+}

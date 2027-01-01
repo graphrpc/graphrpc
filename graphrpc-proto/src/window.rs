@@ -11,7 +11,10 @@
   clippy::unwrap_used
 )]
 
-use crate::{queue::FRAME_OVERHEAD, record::Code};
+use crate::{
+  queue::{FRAME_OVERHEAD, NEED_OF_ANY},
+  record::Code,
+};
 
 /// The room of one direction, of the size that the `HELLO` of this side has said.
 ///
@@ -56,14 +59,20 @@ impl Window {
     Ok(cost)
   }
 
-  /// What a frame has cost goes back to the peer, in steps of half the size. Says whether a `ROOM` is
-  /// due from now on that was not before.
+  /// What a frame has cost goes back to the peer, in steps of half the size, or a sixteenth once
+  /// less than [`NEED_OF_ANY`] is open. Says whether a `ROOM` is due from now on that was not
+  /// before.
   pub(crate) fn back(&mut self, cost: u32) -> bool {
     if self.is_closed() {
       return false;
     }
     self.owed = self.owed.saturating_add(cost);
-    if self.owed < self.size.div_ceil(2) {
+    let step = if self.open < NEED_OF_ANY {
+      self.size.div_ceil(16)
+    } else {
+      self.size.div_ceil(2)
+    };
+    if self.owed < step {
       return false;
     }
     let was_due = self.is_due();

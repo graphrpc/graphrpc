@@ -868,3 +868,98 @@ fn the_limits_that_cannot_be_nothing_are_raised() {
   let back = server.conn.give(call, bytes(b""), false).unwrap_err();
   assert_eq!(back.why, Refused::Full);
 }
+
+#[test]
+fn a_slow_reader_who_takes_all_the_time_is_not_ended() {
+  for (count, len, every) in [
+    (1_000usize, 1_000usize, Duration::from_millis(300)),
+    (1_000, 1_000, Duration::from_millis(230)),
+    (3_000, 200, Duration::from_millis(60)),
+    (40, 30_000, Duration::from_secs(10)),
+  ] {
+    let (mut client, mut server) = pair(Limits::CLIENT, Limits::SERVER);
+    let (c_call, s_call) = subscribed(&mut client, &mut server);
+    let payload = bytes(&vec![7; len]);
+    let mut sent = 0usize;
+    let give_more = |server: &mut Tried<Server>, sent: &mut usize| {
+      while *sent < count {
+        let last = *sent + 1 == count;
+        match server.conn.give(s_call, payload.clone(), last) {
+          Ok(()) => *sent += 1,
+          Err(back) => {
+            assert_eq!(back.why, Refused::Full);
+            break;
+          }
+        }
+      }
+    };
+    let exchange = |client: &mut Tried<Client>, server: &mut Tried<Server>, now: Duration| loop {
+      let c_out = client.says(now);
+      let s_out = server.says(now);
+      if c_out.is_empty() && s_out.is_empty() {
+        break;
+      }
+      if !c_out.is_empty() {
+        server.hears(now, &c_out);
+      }
+      if !s_out.is_empty() {
+        client.hears(now, &s_out);
+      }
+    };
+
+    let mut now = Duration::ZERO;
+    let mut next_take = every;
+    let mut taken = 0usize;
+    let mut ended = false;
+    give_more(&mut server, &mut sent);
+    exchange(&mut client, &mut server, now);
+    while !ended {
+      for event in server.events() {
+        match event {
+          Event::Again(call) if call == s_call => give_more(&mut server, &mut sent),
+          Event::Stopped(call, code) if call == s_call => {
+            panic!(
+              "row ({count}, {len}, {every:?}): server stopped at {now:?} with {code:?} behind {taken}/{count}"
+            );
+          }
+          _ => {}
+        }
+      }
+      let _ = client.events();
+      exchange(&mut client, &mut server, now);
+      let due = [client.conn.due(), server.conn.due()]
+        .into_iter()
+        .flatten()
+        .min();
+      let target = due.map_or(next_take, |d| d.min(next_take));
+      now = target.max(now);
+      client.run(now);
+      server.run(now);
+      exchange(&mut client, &mut server, now);
+      if now >= next_take {
+        match client.conn.take(c_call) {
+          Taken::Item(item) => {
+            assert_eq!(item.as_ref().len(), len);
+            taken += 1;
+            next_take = now + every;
+          }
+          Taken::End => ended = true,
+          Taken::Failed(failed) => {
+            panic!(
+              "row ({count}, {len}, {every:?}): client failed at {now:?} with {:?} behind {taken}/{count}",
+              failed.code()
+            );
+          }
+          Taken::Nothing => next_take = now + every,
+          other => panic!("unexpected {other:?}"),
+        }
+        exchange(&mut client, &mut server, now);
+      }
+    }
+    assert_eq!(taken, count, "row ({count}, {len}, {every:?})");
+    assert_eq!(sent, count, "row ({count}, {len}, {every:?})");
+    server.conn.over(s_call);
+    client.conn.check().unwrap();
+    server.conn.check().unwrap();
+  }
+}
