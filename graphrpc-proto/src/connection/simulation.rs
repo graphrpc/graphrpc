@@ -13,7 +13,7 @@ use super::{Connection, Pipe, PipeKind, marks};
 pub struct Broken(&'static str);
 
 impl Broken {
-  pub(super) const fn new(rule: &'static str) -> Self {
+  pub(crate) const fn new(rule: &'static str) -> Self {
     Self(rule)
   }
 
@@ -52,7 +52,7 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
     if self.life.is_reading() {
       self.form.reader.check()?;
     }
-    self.life.check(asked)
+    self.life.check(asked, self.form.writer.is_writing())
   }
 
   /// A number out of the whole state. Two runs that do the same have the same one behind each step,
@@ -77,7 +77,7 @@ impl<R: Role, P: Parts> Connection<R, Pipe, P> {
 }
 
 /// FNV-1a over 64 bits.
-pub(super) struct Digest(u64);
+pub(crate) struct Digest(u64);
 
 impl Digest {
   const fn new() -> Self {
@@ -85,7 +85,7 @@ impl Digest {
   }
 
   /// Octets, behind their number.
-  pub(super) fn octets(&mut self, octets: &[u8]) {
+  pub(crate) fn octets(&mut self, octets: &[u8]) {
     self.size(octets.len());
     self.raw(octets);
   }
@@ -96,29 +96,29 @@ impl Digest {
     }
   }
 
-  pub(super) fn number(&mut self, number: u64) {
+  pub(crate) fn number(&mut self, number: u64) {
     self.raw(&number.to_le_bytes());
   }
 
-  pub(super) fn size(&mut self, size: usize) {
+  pub(crate) fn size(&mut self, size: usize) {
     self.number(u64::try_from(size).unwrap_or(u64::MAX));
   }
 
-  pub(super) fn flag(&mut self, flag: bool) {
+  pub(crate) fn flag(&mut self, flag: bool) {
     self.raw(&[u8::from(flag)]);
   }
 
-  pub(super) fn kind(&mut self, kind: Kind) {
+  pub(crate) fn kind(&mut self, kind: Kind) {
     self.raw(&[kind.to_raw()]);
   }
 
-  pub(super) fn code(&mut self, code: Option<Code>) {
+  pub(crate) fn code(&mut self, code: Option<Code>) {
     self.flag(code.is_some());
     self.number(code.map_or(0, |code| u64::from(code.raw())));
   }
 
   /// A moment, as the time since `began`.
-  pub(super) fn moment<I: Instant>(&mut self, began: I, moment: Option<I>) {
+  pub(crate) fn moment<I: Instant>(&mut self, began: I, moment: Option<I>) {
     let since = moment.and_then(|moment| moment.checked_duration_since(began));
     self.flag(since.is_some());
     if let Some(since) = since {

@@ -87,6 +87,8 @@ pub(super) enum Why {
   Busy(Option<u32>),
   /// The head has a word that this machine does not know.
   UnknownWord(u32),
+  /// The head carried `left == 0`.
+  Time,
 }
 
 /// The refusal of a call that never got a place.
@@ -102,6 +104,7 @@ impl Refusal {
     let (code, after, word) = match self.why {
       Why::Busy(after) => (Code::BUSY, after, None),
       Why::UnknownWord(word) => (Code::UNKNOWN_WORD, None, Some(word)),
+      Why::Time => (Code::TIME, None, None),
     };
     let mut failure = Failure::new(code);
     failure.not_begun = true;
@@ -111,52 +114,50 @@ impl Refusal {
   }
 }
 
-/// Whether one refusal more can wait.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Place {
-  Free,
-  /// Not before one has gone, however often it is asked.
-  Full,
-  /// There is no memory for a single one.
-  Never,
-}
-
 /// The refusals that have to go, in the order of their calls.
 pub(super) struct Refusals {
   row: Table<Refusal>,
+  /// More memory was refused, and no refusal has gone since.
+  is_refused: bool,
 }
 
 impl Refusals {
   pub(super) const fn new() -> Self {
-    Self { row: Table::new() }
+    Self {
+      row: Table::new(),
+      is_refused: false,
+    }
   }
 
-  /// Makes a place for one more, if there can be one.
-  pub(super) fn place<P: Parts>(&mut self, own: &mut Own<P>, marks: &mut Marks) -> Place {
+  /// Takes the memory for the first step of the row. A server does so before anything can come: so
+  /// there is always room for a refusal, and a call can be refused when there is no memory.
+  pub(super) fn begin<P: Parts>(&mut self, own: &mut Own<P>) -> Result<(), NoMemory> {
+    own.grow(&mut self.row, MOST_REFUSALS)
+  }
+
+  /// Whether there is a place for one more, which it makes if it can.
+  ///
+  /// A row that was refused more memory is full at the length that it has, and nobody is asked again
+  /// before one refusal has gone. So what comes of an `OPEN` does not hang on how often it is offered.
+  pub(super) fn has_place<P: Parts>(&mut self, own: &mut Own<P>, marks: &mut Marks) -> bool {
+    if self.row.len() < self.row.room() {
+      return true;
+    }
     if self.row.len() >= MOST_REFUSALS {
       marks.set(Mark::RefusalsMost);
-      return Place::Full;
+      return false;
     }
 
-    let had = self.row.room();
-    match own.grow(&mut self.row, MOST_REFUSALS) {
-      Ok(()) => {
-        if had > 0 && self.row.room() > had {
-          marks.set(Mark::RefusalsGrew);
-        }
-        Place::Free
-      }
-      Err(NoMemory) if had == 0 => {
-        marks.set(Mark::RefusalsNone);
-        Place::Never
-      }
-      Err(NoMemory) => {
-        marks.set(Mark::RefusalsFull);
-        Place::Full
-      }
-    }
+    self.is_refused = self.is_refused || own.grow(&mut self.row, MOST_REFUSALS).is_err();
+    marks.set(if self.is_refused {
+      Mark::RefusalsFull
+    } else {
+      Mark::RefusalsGrew
+    });
+    !self.is_refused
   }
 
+  /// Adds one where [`has_place`](Self::has_place) has said yes.
   pub(super) fn push(&mut self, refusal: Refusal) {
     self.row.push(refusal);
   }
@@ -167,6 +168,12 @@ impl Refusals {
 
   pub(super) fn take_first(&mut self) {
     self.row.take_first();
+    self.is_refused = false;
+  }
+
+  /// What was asked for the row. It stays when the refusals have gone.
+  pub(super) const fn asked(&self) -> usize {
+    self.row.asked()
   }
 
   #[cfg(any(feature = "simulation", test))]
@@ -180,13 +187,8 @@ impl Refusals {
   }
 
   #[cfg(any(feature = "simulation", test))]
-  pub(super) const fn asked(&self) -> usize {
-    self.row.asked()
-  }
-
-  #[cfg(any(feature = "simulation", test))]
   pub(super) const fn is_refused(&self) -> bool {
-    self.row.is_refused()
+    self.is_refused
   }
 
   #[cfg(any(feature = "simulation", test))]
@@ -195,7 +197,8 @@ impl Refusals {
   }
 }
 
-/// How many frames without a use the peer may still send. Each whole second gives one back.
+/// How many frames without a use the peer may still send. Each whole second and each taken `OPEN`
+/// gives one back.
 ///
 /// Two things have to hold. A peer that keeps the rules is never cut by it. And what is free is
 /// bounded: one `PING` for each silence, and one `PONG` for each `PING` of this side. Whether a frame is
@@ -230,6 +233,16 @@ impl Patience {
       }
       None => false,
     }
+  }
+
+  /// Gives one back when an `OPEN` is taken, capped at [`MOST_USELESS`].
+  pub(super) const fn give_one(&mut self) {
+    let next = self.left.saturating_add(1);
+    self.left = if next > MOST_USELESS {
+      MOST_USELESS
+    } else {
+      next
+    };
   }
 
   #[cfg(any(feature = "simulation", test))]

@@ -23,7 +23,7 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-  /// A frame whose body is `small`, and behind it `long` octets out of a buffer.
+  /// A frame whose body is `small`, and behind it `long` octets out of a buffer or owned octets.
   ///
   /// `None` when a body may not be so long.
   pub(super) fn new(kind: Kind, small: Few<SMALL>, long: usize) -> Option<Self> {
@@ -54,7 +54,7 @@ impl Frame {
 /// The frame that is being written.
 ///
 /// A frame of which one octet has gone goes to its end, whatever happens meanwhile. So all that is
-/// left of it lies here.
+/// left of it lies here (or, for an owned item slice, in `Life`'s writing handle).
 pub(super) struct Writer {
   /// The four octets still have to go, in front of the first frame.
   preface: bool,
@@ -67,6 +67,8 @@ struct Begun {
   front_gone: usize,
   long: Buffer,
   long_gone: usize,
+  /// Length of the external owned-octets slice held by `Life` when `long` is empty.
+  extra_len: usize,
 }
 
 impl Writer {
@@ -87,9 +89,14 @@ impl Writer {
     frame.len().saturating_add(preface)
   }
 
-  /// Begins a frame. `long` is what it has behind its small body. The four octets in front of the
-  /// first one are its own: it has begun with the first of them.
-  pub(super) fn begin(&mut self, next: Next, frame: Frame, long: Buffer) {
+  /// How many octets of preface still precede the very first frame.
+  pub(super) const fn preface_len(&self) -> usize {
+    if self.preface { PIPE_PREFACE.len() } else { 0 }
+  }
+
+  /// Begins a frame. Either `long` or an external `extra_len`-octet slice stands behind `small`.
+  /// The four octets in front of the first one are its own: it has begun with the first of them.
+  pub(super) fn begin(&mut self, next: Next, frame: Frame, long: Buffer, extra_len: usize) {
     let mut front = Few::new();
     if core::mem::take(&mut self.preface) {
       front.push(&PIPE_PREFACE);
@@ -105,22 +112,34 @@ impl Writer {
       front_gone: 0,
       long,
       long_gone: 0,
+      extra_len,
     });
   }
 
   /// Writes on. It gives back what it wrote when the last octet of that has gone, and `None` when
   /// `out` was full before.
-  pub(super) fn write(&mut self, out: &mut Out<'_>) -> Option<(Next, Buffer)> {
+  pub(super) fn write(&mut self, out: &mut Out<'_>, extra: &[u8]) -> Option<(Next, Buffer)> {
     let begun = self.begun.as_mut()?;
     let front = begun.front.as_slice().get(begun.front_gone..)?;
     begun.front_gone = begun.front_gone.saturating_add(out.put(front));
-    let long = begun.long.as_slice().get(begun.long_gone..)?;
-    begun.long_gone = begun.long_gone.saturating_add(out.put(long));
+    let tail = if begun.extra_len > 0 {
+      extra
+    } else {
+      begun.long.as_slice()
+    };
+    let rest = tail.get(begun.long_gone..)?;
+    begun.long_gone = begun.long_gone.saturating_add(out.put(rest));
 
-    if begun.front_gone < begun.front.len() || begun.long_gone < begun.long.len() {
+    if begun.front_gone < begun.front.len() || begun.long_gone < tail.len() {
       return None;
     }
     self.begun.take().map(|begun| (begun.next, begun.long))
+  }
+
+  /// Nothing is written any more, and what has not gone of a frame is dropped. Says how many octets
+  /// had been asked for it.
+  pub(super) fn let_go(&mut self) -> usize {
+    self.begun.take().map_or(0, |begun| begun.long.asked())
   }
 
   #[cfg(any(feature = "simulation", test))]
@@ -132,6 +151,7 @@ impl Writer {
       digest.size(begun.front_gone);
       digest.octets(begun.long.as_slice());
       digest.size(begun.long_gone);
+      digest.size(begun.extra_len);
     }
   }
 

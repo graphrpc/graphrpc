@@ -2,20 +2,20 @@
 
 /// Up to `N` octets.
 #[derive(Clone, Copy)]
-pub(super) struct Few<const N: usize> {
+pub(crate) struct Few<const N: usize> {
   octets: [u8; N],
   len: usize,
 }
 
 impl<const N: usize> Few<N> {
-  pub(super) const fn new() -> Self {
+  pub(crate) const fn new() -> Self {
     Self {
       octets: [0; N],
       len: 0,
     }
   }
 
-  pub(super) fn as_slice(&self) -> &[u8] {
+  pub(crate) fn as_slice(&self) -> &[u8] {
     self.octets.get(..self.len).unwrap_or_default()
   }
 
@@ -28,7 +28,7 @@ impl<const N: usize> Few<N> {
   }
 
   /// Adds as many of `octets` as there is room for.
-  pub(super) fn push(&mut self, octets: &[u8]) {
+  pub(crate) fn push(&mut self, octets: &[u8]) {
     let room = self.octets.get_mut(self.len..).unwrap_or_default();
     self.len = self.len.saturating_add(put(room, octets));
   }

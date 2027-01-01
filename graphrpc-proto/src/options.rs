@@ -19,9 +19,20 @@ use crate::{frame::Side, record::Hello};
 /// [`Limits::CLIENT`] and [`Limits::SERVER`] have the defaults. What `HELLO` says to the peer has a
 /// least value in the protocol: 65,536 octets, and 16 calls at a server. So has `quiet`: one second.
 /// What is smaller is raised to it when the connection is made.
+///
+/// ```
+/// use graphrpc_proto::Limits;
+///
+/// let mut limits = Limits::SERVER;
+/// limits.calls = 1_024;
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Limits {
   /// How many calls of the peer may be open at once. `HELLO` says it; for a server alone.
+  ///
+  /// Beside the rooms a call holds its head until [`begin`](crate::Connection::begin): up to 16,384
+  /// octets.
   pub calls: u32,
 
   /// The room of a new call towards this side, in octets. `HELLO` says it.
@@ -50,7 +61,22 @@ pub struct Limits {
 
   /// How long the carrier may take nothing, though something waits to be written. Then the
   /// connection ends with [`SILENT`](crate::record::Code::SILENT).
+  ///
+  /// As long as nothing waits, a carrier that is dead looks like one that is at rest. The `PING`
+  /// behind `quiet` is then the first that waits, so a dead carrier is found within `quiet` and
+  /// `stuck` together.
   pub stuck: Duration,
+
+  /// How long a call may run at a server when the caller says no shorter time. `None`: no limit.
+  ///
+  /// When that time, or the caller's, is over, the call ends with
+  /// [`TIME`](crate::record::Code::TIME). So does a call whose program has given its end, unless
+  /// with [`When::Now`](crate::When::Now), while the last frame of the answer still waits for the
+  /// carrier.
+  ///
+  /// A subscription is freed of both times once [`begin`](crate::Connection::begin) has said `true`
+  /// for it, or with the first item that [`give`](crate::Connection::give) takes.
+  pub time: Option<Duration>,
 }
 
 impl Limits {
@@ -71,6 +97,7 @@ impl Limits {
     quiet: Duration::from_secs(25),
     answer: Duration::from_secs(10),
     stuck: Duration::from_secs(30),
+    time: Some(Duration::from_secs(30)),
   };
 
   /// The defaults of a client.
@@ -78,6 +105,7 @@ impl Limits {
     calls: 0,
     request: 0,
     hello: Duration::from_secs(10),
+    time: None,
     ..Self::SERVER
   };
 
@@ -98,11 +126,12 @@ impl Limits {
 
 /// What a client's connection is made with.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct ClientOptions<'o> {
   /// The limits.
   pub limits: Limits,
 
-  /// How arguments and answers are laid on this connection, such as `groto/1`.
+  /// How arguments and answers are laid on this connection, such as `sheer/1`.
   pub flavor: &'o [u8],
 
   /// Who is calling, in the application's own words: credentials, such as a token.
@@ -110,6 +139,39 @@ pub struct ClientOptions<'o> {
 
   /// The fingerprint of the client's schema, 8 to 32 octets.
   pub schema: Option<&'o [u8]>,
+}
+
+impl<'o> ClientOptions<'o> {
+  /// Options with this flavor and [`Limits::CLIENT`], without credentials and without a schema.
+  pub const fn new(flavor: &'o [u8]) -> Self {
+    Self {
+      limits: Limits::CLIENT,
+      flavor,
+      who: None,
+      schema: None,
+    }
+  }
+
+  /// With other limits.
+  #[must_use]
+  pub const fn with_limits(mut self, limits: Limits) -> Self {
+    self.limits = limits;
+    self
+  }
+
+  /// With credentials.
+  #[must_use]
+  pub const fn with_who(mut self, who: &'o [u8]) -> Self {
+    self.who = Some(who);
+    self
+  }
+
+  /// With the fingerprint of a schema.
+  #[must_use]
+  pub const fn with_schema(mut self, schema: &'o [u8]) -> Self {
+    self.schema = Some(schema);
+    self
+  }
 }
 
 /// Prints whether there are credentials, and never the credentials.
@@ -126,6 +188,7 @@ impl fmt::Debug for ClientOptions<'_> {
 
 /// What a server's connection is made with.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ServerOptions {
   /// The limits.
   pub limits: Limits,
@@ -136,8 +199,43 @@ pub struct ServerOptions {
   /// The fingerprint of the server's schema, 8 to 32 octets.
   pub schema: Option<&'static [u8]>,
 
-  /// After how many milliseconds a caller may come back who was refused for want of a place.
+  /// After how many milliseconds a caller may come back who was refused for want of a place or of
+  /// memory. It stands in every [`BUSY`](crate::record::Code::BUSY) that the connection says by
+  /// itself. A program that says one puts its own time there.
   pub busy_after: Option<u32>,
+}
+
+impl ServerOptions {
+  /// Options with these flavors and [`Limits::SERVER`], without a schema.
+  pub const fn new(flavors: &'static [&'static [u8]]) -> Self {
+    Self {
+      limits: Limits::SERVER,
+      flavors,
+      schema: None,
+      busy_after: None,
+    }
+  }
+
+  /// With other limits.
+  #[must_use]
+  pub const fn with_limits(mut self, limits: Limits) -> Self {
+    self.limits = limits;
+    self
+  }
+
+  /// With the fingerprint of a schema.
+  #[must_use]
+  pub const fn with_schema(mut self, schema: &'static [u8]) -> Self {
+    self.schema = Some(schema);
+    self
+  }
+
+  /// With a time after which a caller may come back who was refused for want of a place.
+  #[must_use]
+  pub const fn with_busy_after(mut self, milliseconds: u32) -> Self {
+    self.busy_after = Some(milliseconds);
+    self
+  }
 }
 
 /// The options of either side.
