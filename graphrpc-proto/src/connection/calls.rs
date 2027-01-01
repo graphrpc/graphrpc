@@ -876,4 +876,768 @@ impl<P: Parts> Life<P> {
     };
     self.end_call(idx, EndCall::of_machine(self.side, code));
   }
+
+  // ---- outgoing call frames: small frames and Turns items
+
+  /// Previews the highest-priority owed small frame of `idx` without taking anything.
+  ///
+  /// Order within one call: `OPEN`, then `STOP`, `END` or `FAIL`.
+  pub(super) fn call_small_frame(&self, idx: usize) -> Option<Frame> {
+    let slot = self.table.slot(idx)?;
+    let raw = slot.number.raw();
+    let mut small = Few::new();
+
+    if let Some(open) = &slot.owes_open {
+      return Frame::numbered(Kind::Open, raw, small, open.as_ref().len());
+    }
+    if let Some(code) = slot.owes_stop {
+      let mut body = [0u8; Stop::MAX_LEN];
+      let len = Stop::new(code.raw()).write(&mut body);
+      small.push(body.get(..len)?);
+      return Frame::numbered(Kind::Stop, raw, small, 0);
+    }
+    if slot.owes_end {
+      return Frame::numbered(Kind::End, raw, small, 0);
+    }
+    if let Some(fail) = &slot.owes_fail {
+      let long = fail.preview(&mut small)?;
+      return Frame::numbered(Kind::Fail, raw, small, long);
+    }
+    None
+  }
+
+  /// Commits the first octet of the highest-priority owed small frame of `idx`.
+  ///
+  /// Returns `(Buffer, extra_len)`. When `extra_len > 0`, the octets stand in `self.writing_octets`.
+  pub(super) fn begins_call_small(&mut self, idx: usize) -> (Buffer, usize) {
+    let mut long = Buffer::new();
+    let mut extra_len = 0;
+    if let Some(slot) = self.table.slot_mut(idx) {
+      if let Some(octets) = slot.owes_open.take() {
+        slot.open_sent = true;
+        let _ = self.calls.accept(slot.number);
+        self.free_stops = self.free_stops.saturating_add(1);
+        extra_len = octets.as_ref().len();
+        self.writing_octets = Some(WritingOctets {
+          octets,
+          start: 0,
+          end: extra_len,
+        });
+        // Its first item may go from here on.
+        self.is_held = false;
+        self.table.sync_ready(idx);
+      } else if slot.owes_stop.is_some() {
+        slot.owes_stop = None;
+      } else if slot.owes_end {
+        slot.owes_end = false;
+        self.own_end_goes(idx, Code::DONE);
+      } else if let Some(fail) = slot.owes_fail.take() {
+        self.own_end_goes(idx, fail.code());
+        long = fail.take_buffer();
+      }
+    }
+    self.table.sync_small(idx);
+    self.try_free_place(idx);
+    (long, extra_len)
+  }
+
+  /// The first octet of the last frame of this side goes: an `ITEM_LAST` or `END`, or a `FAIL` with
+  /// this code. The answer of a server ends the call.
+  fn own_end_goes(&mut self, idx: usize, code: Code) {
+    match self.table.slot(idx).map(|slot| slot.state) {
+      Some(CallState::Asker(Asker::Asking)) => {
+        self.table.set_state(idx, CallState::Asker(Asker::Waiting));
+      }
+      Some(CallState::Answerer(state)) if state != Answerer::Over => {
+        self
+          .table
+          .set_state(idx, CallState::Answerer(Answerer::Over));
+        self.end_request(idx, code, state == Answerer::Asked);
+      }
+      _ => {}
+    }
+  }
+
+  /// Asks `Turns` who writes the next frame of an item, and commits its first octet.
+  ///
+  /// Caller has already confirmed `out` has room for any item frame (`> 0` for octets,
+  /// `>= MAX_FRAME_LEN` for messages).
+  pub(super) fn next_turn(&mut self) -> Option<(Frame, usize)> {
+    self.is_held = false;
+    if !self.has_item() {
+      return None;
+    }
+
+    // `Turns` may be a program's. Where it names a call that cannot go, that one is passed over and
+    // another one is asked for, as often as there are calls.
+    let table = &self.table;
+    let who_can = |sender: Sender| {
+      let Sender::Call(call) = sender;
+      table.resolve(call).filter(|idx| table.can_send(*idx))
+    };
+    for _ in 0..table.active_count() {
+      let Some(named) = self
+        .own
+        .turns()
+        .next(&mut |sender| who_can(sender).is_some())
+      else {
+        break;
+      };
+      if let Some(idx) = who_can(named) {
+        return self.begins_item(idx);
+      }
+      self.marks.set(Mark::TurnPassedOver);
+    }
+    self.marks.set(Mark::TurnsHeld);
+    self.is_held = true;
+    None
+  }
+
+  /// Commits the first octet of the next frame of the item in front, for which there is room.
+  fn begins_item(&mut self, idx: usize) -> Option<(Frame, usize)> {
+    let slot = self.table.slot_mut(idx)?;
+    let room = self.send_conn_room.min(slot.send_room);
+    let piece = slot.out.take_piece(&mut self.own, room)?;
+    let len = piece.end.saturating_sub(piece.start);
+    let frame = Frame::numbered(piece.kind, slot.number.raw(), Few::new(), len)?;
+
+    self.send_conn_room = self.send_conn_room.saturating_sub(piece.cost);
+    slot.send_room = slot.send_room.saturating_sub(piece.cost);
+    match piece.drained_end {
+      OutEnd::None | OutEnd::Last => {}
+      OutEnd::End => slot.owes_end = true,
+      OutEnd::Fail(fail) => slot.owes_fail = Some(fail),
+    }
+    self.writing_octets = Some(WritingOctets {
+      octets: piece.octets,
+      start: piece.start,
+      end: piece.end,
+    });
+
+    if slot.need().is_some() {
+      self.table.sync_ready(idx);
+    } else {
+      self.leave_turns(idx);
+    }
+    if piece.kind == Kind::ItemLast {
+      self.own_end_goes(idx, Code::DONE);
+    }
+    self.table.sync_small(idx);
+    self.try_free_place(idx);
+    Some((frame, len))
+  }
+
+  // ---- timers and connection-wide call transitions
+
+  pub(super) fn note_call_due(&mut self, at: P::Instant) {
+    self.call_due = Some(self.call_due.map_or(at, |cur| cur.min(at)));
+  }
+
+  /// Goes once over the open calls from `position` on, in the order of their numbers, and ends each
+  /// for which `how` has an answer.
+  fn end_open_calls(
+    &mut self,
+    mut position: usize,
+    mut how: impl FnMut(&Slot<P>) -> Option<EndCall<P>>,
+  ) {
+    while position < self.table.positions() {
+      if let Some(idx) = self.table.at_position(position)
+        && let Some(slot) = self.table.slot(idx)
+        && !slot.state.is_over()
+        && let Some(how) = how(slot)
+      {
+        self.end_call(idx, how);
+      }
+      position = position.saturating_add(1);
+    }
+    self.table.mend_order();
+  }
+
+  /// Ends every open call whose time is over, and finds out when the next one is due.
+  pub(super) fn expire_calls(&mut self) {
+    let (now, side) = (self.now, self.side);
+    let mut next: Option<P::Instant> = None;
+    let mut is_any = false;
+    self.end_open_calls(0, |slot| {
+      let at = slot.deadline?;
+      if at > now {
+        next = Some(next.map_or(at, |next| next.min(at)));
+        return None;
+      }
+      is_any = true;
+      Some(EndCall::of_machine(side, Code::TIME))
+    });
+    self.call_due = next;
+    if is_any {
+      self.marks.set(Mark::CallTimedOut);
+    }
+  }
+
+  /// Server `away(DONE)`: ends every subscription that would never be done, with `FAIL(AWAY)` and
+  /// `Stopped`. One whose program has given it an end goes on to that end, as every other call does.
+  pub(super) fn end_subscriptions_on_away(&mut self) {
+    if self.side == Side::Server {
+      self.end_open_calls(0, |slot| {
+        (slot.is_subscription && !slot.send_closed)
+          .then_some(EndCall::ServerFail { code: Code::AWAY })
+      });
+    }
+  }
+
+  /// Time given to `away(DONE)` is over: ends every open call.
+  pub(super) fn end_open_calls_on_leave_timeout(&mut self) {
+    let side = self.side;
+    let code = match side {
+      Side::Server => Code::AWAY,
+      Side::Client => Code::TIME,
+    };
+    self.end_open_calls(0, |_| Some(EndCall::of_machine(side, code)));
+  }
+
+  /// Peer's first `AWAY`: on a client, every call above `number` ends as `Failed(AWAY)` with
+  /// `not_begun = true`, and nothing more goes out for it.
+  pub(super) fn on_their_first_away(&mut self, number: Number) {
+    if self.side != Side::Client {
+      return;
+    }
+    let (mut is_any, mut is_unsent) = (false, false);
+    self.end_open_calls(self.table.position_above(number), |slot| {
+      is_any = true;
+      is_unsent |= !slot.open_sent;
+      Some(EndCall::ClientFail {
+        failed: Failed::local(Code::AWAY, true, !slot.open_sent),
+        owes_stop: None,
+      })
+    });
+    if is_any {
+      self.marks.set(Mark::CallAwayAbove);
+    }
+    if is_unsent {
+      self.marks.set(Mark::CallNeverLeft);
+    }
+  }
+
+  /// Connection is ending or over: ends every open call with `CUT` and drops remaining owed small
+  /// frames on already-`Over` calls.
+  pub(super) fn end_all_calls_on_close(&mut self) {
+    let side = self.side;
+    let mut is_unsent = false;
+    self.end_open_calls(0, |slot| {
+      Some(match side {
+        Side::Server => EndCall::ServerCut { code: Code::CUT },
+        Side::Client => {
+          is_unsent |= !slot.open_sent;
+          EndCall::ClientFail {
+            failed: Failed::local(Code::CUT, false, !slot.open_sent),
+            owes_stop: None,
+          }
+        }
+      })
+    });
+    if is_unsent {
+      self.marks.set(Mark::CallNeverLeft);
+    }
+
+    while let Some(idx) = self.table.first_small() {
+      if let Some(slot) = self.table.slot_mut(idx) {
+        slot.clear_owed(&mut self.own);
+      }
+      self.table.sync_small(idx);
+      self.try_free_place(idx);
+    }
+  }
+
+  // ---- program verbs backed by `Life`
+
+  pub(super) fn open(
+    &mut self,
+    now: P::Instant,
+    head: &Head<'_>,
+    request: Octets<P>,
+    last: bool,
+  ) -> Result<Call, Back<P>> {
+    self.tick(now);
+
+    if head.one_way || head.bare || head.number.is_some() {
+      return Err(Back {
+        why: Refused::NotSaid,
+        octets: request,
+      });
+    }
+    let method = match head.what {
+      What::Method(method) if method.root() != Root::Push => method,
+      _ => {
+        return Err(Back {
+          why: Refused::NotSaid,
+          octets: request,
+        });
+      }
+    };
+
+    if !self.is_reading() || self.stage == Stage::Leaving || self.theirs.is_some() {
+      return Err(Back {
+        why: Refused::Over,
+        octets: request,
+      });
+    }
+
+    if self.stage == Stage::Greeting || self.table.active_count() >= self.peer_takes.calls as usize
+    {
+      self.wants_free = true;
+      return Err(Back {
+        why: Refused::Full,
+        octets: request,
+      });
+    }
+
+    if request.as_ref().len() > self.peer_takes.request as usize
+      || head.encoded_len() > MAX_BODY as usize
+    {
+      return Err(Back {
+        why: Refused::TooLong,
+        octets: request,
+      });
+    }
+
+    let mut next_numbers = self.assigned;
+    let Ok(number) = next_numbers.next_number() else {
+      return Err(Back {
+        why: Refused::NoNumbers,
+        octets: request,
+      });
+    };
+
+    let head_octets = match encode_head(&mut self.own, head) {
+      Ok(octets) => octets,
+      Err(why) => {
+        return Err(Back {
+          why,
+          octets: request,
+        });
+      }
+    };
+
+    if self
+      .table
+      .reserve_one(&mut self.own, self.peer_takes.calls as usize)
+      .is_err()
+    {
+      return Err(Back {
+        why: Refused::NoMemory,
+        octets: request,
+      });
+    }
+
+    let is_subscription = method.root() == Root::Subscription;
+    let deadline = if is_subscription {
+      None
+    } else {
+      head
+        .left
+        .and_then(|ms| self.now.checked_add_duration(Duration::from_millis(ms)))
+    };
+
+    let Ok((idx, call)) = self.table.insert(
+      &mut self.own,
+      self.peer_takes.calls as usize,
+      NewSlot {
+        number,
+        state: CallState::Asker(Asker::Asking),
+        send_closed: last,
+        open_sent: false,
+        is_subscription,
+        send_room: self.peer_takes.room,
+        recv_room: self.limits.room,
+        deadline,
+        kept_head: None,
+        owes_open: Some(head_octets),
+      },
+    ) else {
+      return Err(Back {
+        why: Refused::NoMemory,
+        octets: request,
+      });
+    };
+
+    if self.own.turns().enter(Sender::Call(call)).is_err() {
+      let _ = self.table.free_slot(idx, &mut self.own);
+      return Err(Back {
+        why: Refused::NoMemory,
+        octets: request,
+      });
+    }
+
+    // `slot.out` is freshly empty, so pushing into `first` never allocates or fails.
+    if let Some(slot) = self.table.slot_mut(idx) {
+      slot.has_in_turns = true;
+      if request.as_ref().is_empty() {
+        self.marks.set(Mark::CallEmptyItem);
+      }
+      if let Err(back) = slot.out.push(&mut self.own, request, last) {
+        let _ = self.table.free_slot(idx, &mut self.own);
+        return Err(back);
+      }
+    }
+
+    self.assigned = next_numbers;
+    if let Some(at) = deadline {
+      self.note_call_due(at);
+    }
+    Ok(call)
+  }
+
+  pub(super) fn head(&self, call: Call) -> Option<Head<'_>> {
+    let idx = self.table.resolve(call)?;
+    let octets = self.table.slot(idx)?.kept_head.as_ref()?;
+    Head::read(octets.as_ref()).ok()
+  }
+
+  pub(super) fn take(&mut self, call: Call) -> Taken<P> {
+    let Some(idx) = self.table.resolve(call) else {
+      return Taken::Nothing;
+    };
+    let taken = match self.table.slot_mut(idx) {
+      Some(slot) => slot.line.take(&mut self.own),
+      None => return Taken::Nothing,
+    };
+    // A caller that has the end of its call may have forgotten it, and hears nothing more of it.
+    if self.side == Side::Client && matches!(taken, Taken::End | Taken::Failed(_)) {
+      self.table.clear_events(idx);
+    }
+
+    // What was taken before the program was told of it is not said any more.
+    let is_empty = self
+      .table
+      .slot(idx)
+      .is_some_and(|slot| !slot.line.has_takeable());
+    if is_empty
+      && self.table.withdraw_event(idx, EVT_SOMETHING)
+      && let Some(slot) = self.table.slot_mut(idx)
+    {
+      slot.line.arm();
+    }
+    self.try_free_place(idx);
+    taken
+  }
+
+  pub(super) fn give(&mut self, call: Call, octets: Octets<P>, last: bool) -> Result<(), Back<P>> {
+    let Some(idx) = self.table.resolve(call) else {
+      return Err(Back {
+        why: Refused::Over,
+        octets,
+      });
+    };
+    let len = octets.as_ref().len();
+    let (is_closed, enters) = match self.table.slot(idx) {
+      // Behind another item it changes nothing: for that one the call is in the turns, or has no
+      // room.
+      Some(slot) => (
+        slot.state.is_over() || slot.send_closed,
+        slot.out.is_empty() && need_of(len) <= slot.send_room,
+      ),
+      None => (true, false),
+    };
+    if is_closed {
+      return Err(Back {
+        why: Refused::Over,
+        octets,
+      });
+    }
+    if len > self.peer_takes.item as usize {
+      return Err(Back {
+        why: Refused::TooLong,
+        octets,
+      });
+    }
+
+    if enters && self.own.turns().enter(Sender::Call(call)).is_err() {
+      return Err(Back {
+        why: Refused::NoMemory,
+        octets,
+      });
+    }
+    if let Some(slot) = self.table.slot_mut(idx) {
+      if let Err(back) = slot.out.push(&mut self.own, octets, last) {
+        if enters {
+          self.own.turns().leave(Sender::Call(call));
+        }
+        return Err(back);
+      }
+      slot.has_in_turns |= enters;
+      slot.send_closed = last;
+      if self.side == Side::Server {
+        slot.has_begun = true;
+        slot.kept_head = None;
+        if slot.is_subscription {
+          slot.deadline = None;
+        }
+      }
+    }
+    if len == 0 {
+      self.marks.set(Mark::CallEmptyItem);
+    }
+    self.is_held = false;
+    self.table.sync_ready(idx);
+    Ok(())
+  }
+
+  pub(super) fn finish(&mut self, call: Call) {
+    let Some(idx) = self.table.resolve(call) else {
+      return;
+    };
+    let mut enqueue = false;
+    if let Some(slot) = self.table.slot_mut(idx) {
+      if slot.state.is_over() || slot.send_closed {
+        return;
+      }
+      slot.send_closed = true;
+      if slot.out.is_empty() {
+        slot.owes_end = true;
+        enqueue = true;
+      } else {
+        slot.out.set_end();
+      }
+    }
+    if enqueue {
+      self.table.enqueue_small(idx);
+    }
+  }
+
+  pub(super) fn stop_call(&mut self, call: Call, code: Code) {
+    let Some(idx) = self.table.resolve(call) else {
+      return;
+    };
+    match self.side {
+      Side::Client
+        if self
+          .table
+          .slot(idx)
+          .is_some_and(|slot| slot.state.is_over()) =>
+      {
+        self.let_go_of(idx);
+      }
+      Side::Client => self.end_call(idx, EndCall::ClientStop { code }),
+      Side::Server => {
+        let Some(state) = self.table.slot(idx).map(|s| s.state) else {
+          return;
+        };
+        match state {
+          CallState::Answerer(Answerer::Asked) => {
+            self
+              .table
+              .set_state(idx, CallState::Answerer(Answerer::Enough));
+            self.end_recv_half(idx, true);
+            if let Some(slot) = self.table.slot_mut(idx) {
+              slot.owes_stop = Some(code);
+            }
+            self.table.enqueue_small(idx);
+          }
+          CallState::Answerer(Answerer::Over) => {
+            self.end_recv_half(idx, true);
+            self.try_free_place(idx);
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+
+  /// A caller wants nothing more of a call that is over. What the peer is still told of it, and why,
+  /// stays as it is.
+  fn let_go_of(&mut self, idx: usize) {
+    self.marks.set(Mark::CallLetGo);
+    if let Some(slot) = self.table.slot_mut(idx) {
+      slot.stopped_by_program = true;
+      slot.line.clear_all(&mut self.own);
+    }
+    self.table.clear_events(idx);
+    self.try_free_place(idx);
+  }
+
+  pub(super) fn begin(&mut self, call: Call) -> bool {
+    let Some(idx) = self.table.resolve(call) else {
+      return false;
+    };
+    let Some(slot) = self.table.slot_mut(idx) else {
+      return false;
+    };
+    if slot.state.is_over() || slot.send_closed {
+      return false;
+    }
+    slot.has_begun = true;
+    slot.kept_head = None;
+    if slot.is_subscription {
+      slot.deadline = None;
+    }
+    self.table.set_handler_runs(idx, true);
+    true
+  }
+
+  pub(super) fn fail(&mut self, call: Call, failure: &Failure<'_>, when: When) {
+    let Some(idx) = self.table.resolve(call) else {
+      return;
+    };
+    let (is_over, send_closed, has_begun, queue_empty) = match self.table.slot(idx) {
+      Some(slot) => (
+        slot.state.is_over(),
+        slot.send_closed,
+        slot.has_begun,
+        slot.out.is_empty(),
+      ),
+      None => return,
+    };
+    if is_over {
+      return;
+    }
+    if when == When::Behind && send_closed {
+      return;
+    }
+
+    let owed = self.encode_failure(failure, !has_begun);
+    match when {
+      When::Now => self.end_call(idx, EndCall::ServerProgramFail(owed)),
+      When::Behind => {
+        if let Some(slot) = self.table.slot_mut(idx) {
+          slot.send_closed = true;
+          if queue_empty {
+            slot.owes_fail = Some(owed);
+          } else {
+            slot.out.set_fail(owed);
+          }
+        }
+        if queue_empty {
+          self.table.enqueue_small(idx);
+        }
+      }
+    }
+  }
+
+  pub(super) fn over_call(&mut self, call: Call) {
+    let Some(idx) = self.table.resolve(call) else {
+      return;
+    };
+    self.table.set_handler_runs(idx, false);
+    let needs_internal = match self.table.slot_mut(idx) {
+      Some(slot) => {
+        slot.over_called = true;
+        slot.line.clear_all(&mut self.own);
+        !slot.state.is_over() && !slot.send_closed
+      }
+      None => return,
+    };
+    self.table.clear_events(idx);
+    if needs_internal {
+      self.marks.set(Mark::CallOverInternal);
+      let not_begun = self.table.slot(idx).is_some_and(|s| !s.has_begun);
+      self.end_call(
+        idx,
+        EndCall::ServerProgramFail(OwedFail::Bare {
+          code: Code::INTERNAL,
+          not_begun,
+          after: None,
+        }),
+      );
+    } else {
+      self.try_free_place(idx);
+    }
+  }
+
+  /// Encodes a program `Failure` with the machine's own `not_begun` mark.
+  ///
+  /// Invalid failures (`code == 0` or longer than `MAX_BODY`) fall back to `INTERNAL`; memory
+  /// refusal falls back to the code with the mark and the time to come back after.
+  fn encode_failure(&mut self, failure: &Failure<'_>, not_begun: bool) -> OwedFail {
+    let mut effective = *failure;
+    effective.not_begun = not_begun;
+
+    let len = effective.encoded_len();
+    if effective.code.raw() == 0 || len > MAX_BODY as usize {
+      self.marks.set(Mark::CallFailFallback);
+      return OwedFail::Bare {
+        code: Code::INTERNAL,
+        not_begun,
+        after: None,
+      };
+    }
+
+    if len <= SMALL {
+      let mut raw = [0u8; SMALL];
+      if let Ok(written) = effective.write(&mut raw) {
+        let mut few = Few::new();
+        few.push(raw.get(..written).unwrap_or_default());
+        return OwedFail::Small(few);
+      }
+      self.marks.set(Mark::CallFailFallback);
+      return OwedFail::Bare {
+        code: Code::INTERNAL,
+        not_begun,
+        after: None,
+      };
+    }
+
+    match self.own.buffer(len) {
+      Ok(mut buffer) => {
+        if buffer.fill(len, |out| effective.write(out)).is_ok() {
+          OwedFail::Long(buffer)
+        } else {
+          self.own.release(buffer);
+          self.marks.set(Mark::CallFailFallback);
+          OwedFail::Bare {
+            code: Code::INTERNAL,
+            not_begun,
+            after: None,
+          }
+        }
+      }
+      Err(NoMemory) => {
+        self.marks.set(Mark::CallFailFallback);
+        OwedFail::Bare {
+          code: effective.code,
+          not_begun,
+          after: effective.after,
+        }
+      }
+    }
+  }
+}
+
+/// Encodes an outgoing `OPEN` head into shared [`Octets`] through [`Memory`](crate::Memory).
+fn encode_head<P: Parts>(
+  own: &mut crate::memory::Own<P>,
+  head: &Head<'_>,
+) -> Result<Octets<P>, Refused> {
+  let len = head.encoded_len();
+  if len > MAX_BODY as usize {
+    return Err(Refused::TooLong);
+  }
+  if len <= 256 {
+    let mut raw = [0u8; 256];
+    let written = head.write(&mut raw).map_err(|err| match err {
+      WriteError::TooLong => Refused::TooLong,
+      WriteError::Protocol | WriteError::NoRoom => Refused::NotSaid,
+    })?;
+    own
+      .store_octets(raw.get(..written).unwrap_or_default())
+      .map_err(|NoMemory| Refused::NoMemory)
+  } else {
+    encode_large_head(own, head, len)
+  }
+}
+
+#[inline(never)]
+fn encode_large_head<P: Parts>(
+  own: &mut crate::memory::Own<P>,
+  head: &Head<'_>,
+  len: usize,
+) -> Result<Octets<P>, Refused> {
+  let mut raw = [0u8; MAX_BODY as usize];
+  let written = head
+    .write(raw.get_mut(..len).unwrap_or_default())
+    .map_err(|err| match err {
+      WriteError::TooLong => Refused::TooLong,
+      WriteError::Protocol | WriteError::NoRoom => Refused::NotSaid,
+    })?;
+  own
+    .store_octets(raw.get(..written).unwrap_or_default())
+    .map_err(|NoMemory| Refused::NoMemory)
 }
