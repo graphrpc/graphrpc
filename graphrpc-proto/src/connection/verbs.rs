@@ -79,8 +79,9 @@ impl<R: Role, F: Form, P: Parts> Connection<R, F, P> {
   /// has not begun by it.
   ///
   /// `Full` says that [`Limits::given`](crate::Limits::given) octets of this call wait to be sent, or
-  /// [`Limits::given_of_all`](crate::Limits::given_of_all) of all. [`Event::Again`](crate::Event::Again)
-  /// follows when that is over, unless this direction ends before.
+  /// [`Limits::given_of_all`](crate::Limits::given_of_all) of all while this call already has an item
+  /// waiting. [`Event::Again`](crate::Event::Again) follows when that is over, unless this direction
+  /// ends before; a `give` that is taken answers every `Full` before it, so its `Again` may not come.
   pub fn give(&mut self, call: Call, octets: Octets<P>, last: bool) -> Result<(), Back<P>> {
     let result = self.life.give(call, octets, last);
     self.settle();

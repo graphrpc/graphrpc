@@ -54,8 +54,8 @@ pub struct Limits {
   /// has taken yet, and heads. An item that would pass it ends its call as one does for which there is
   /// no memory, and a call is refused with [`BUSY`](crate::record::Code::BUSY). The others go on.
   ///
-  /// The tables of the connection, and what this side sends, do not count here. An item larger than
-  /// this never comes, whatever `item` says.
+  /// The tables of the connection, what this side sends, and the words of a `FAIL` (up to 16 KiB
+  /// for a call) do not count here. An item larger than this never comes, whatever `item` says.
   pub memory: u32,
 
   /// So many octets of one call may wait to be sent. From there on
@@ -98,8 +98,8 @@ pub struct Limits {
   /// It is so for a call that has no time of its own, such as a subscription. Every other one waits
   /// until its time is over.
   ///
-  /// The least rate that goes on is a sixteenth of the receiver's [`room`](Self::room) in the
-  /// sender's `slow`.
+  /// `slow` counts from the first octet of the last frame that began to go for the call. The least
+  /// rate that goes on is a sixteenth of the receiver's [`room`](Self::room) in the sender's `slow`.
   pub slow: Duration,
 
   /// How long a call may run at a server when the caller says no shorter time. `None`: no limit.
