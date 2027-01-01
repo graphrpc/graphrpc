@@ -28,6 +28,9 @@ simulation = []
 [dependencies]
 packvec = { version = "0.3", default-features = false }
 
+[dev-dependencies]
+graphrpc-sim = { path = "../graphrpc-sim" }
+
 [lints]
 workspace = true
 

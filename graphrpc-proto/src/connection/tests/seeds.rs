@@ -9,7 +9,11 @@ use std::{collections::VecDeque, vec, vec::Vec};
 use crate::{
   Budget, Client, ClientOptions, End, Ended, Ending, Event, Input, Left, Limits, Out, PipeKind,
   Role, Server, ServerOptions, Then, Took,
-  connection::{life::Next, marks::MARKS, owed::MOST_USELESS},
+  connection::{
+    life::Next,
+    marks::{LIFE_MARKS, MARKS},
+    owed::MOST_USELESS,
+  },
   frame::{Form, Header, Kind, Number, PIPE_PREFACE, Side},
   record::{AwayWords, Code, Failure},
 };
@@ -17,7 +21,7 @@ use crate::{
 use super::{FLAVORS, Refusing, SCHEMA, Tried, at, hex};
 
 /// SplitMix64.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
   fn next(&mut self) -> u64 {
@@ -29,19 +33,19 @@ impl Rng {
   }
 
   /// A number below `most`, which is not 0.
-  fn below(&mut self, most: u64) -> u64 {
+  pub(super) fn below(&mut self, most: u64) -> u64 {
     self.next() % most
   }
 
-  fn size(&mut self, from: usize, to: usize) -> usize {
+  pub(super) fn size(&mut self, from: usize, to: usize) -> usize {
     from + self.below((to - from + 1) as u64) as usize
   }
 
-  fn one_in(&mut self, many: u64) -> bool {
+  pub(super) fn one_in(&mut self, many: u64) -> bool {
     self.below(many) == 0
   }
 
-  fn millis(&mut self, most: u64) -> Duration {
+  pub(super) fn millis(&mut self, most: u64) -> Duration {
     Duration::from_millis(self.below(most + 1))
   }
 }
@@ -368,9 +372,9 @@ fn run(seed: u64, is_watched: bool) -> Run {
     PipeKind::Octets
   };
   let budget = Budget::new(usize::MAX);
-  let parts = |rng: &mut Rng| {
+  let parts = |rng: &mut Rng, tight: bool| {
     let refuses = rng.one_in(3).then(|| rng.size(1, 9));
-    Refusing::new(budget.clone(), refuses)
+    Refusing::with_tight(budget.clone(), refuses, tight)
   };
 
   let mut quiet = |limits: Limits| Limits {
@@ -392,7 +396,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
       schema: None,
     },
     kind,
-    parts(&mut rng),
+    parts(&mut rng, false),
     is_watched,
   );
   let server = Peer::<Server>::new(
@@ -403,7 +407,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
       busy_after: rng.one_in(2).then_some(200),
     },
     kind,
-    parts(&mut rng),
+    parts(&mut rng, true),
     is_watched,
   );
   let (Some(mut client), Some(mut server)) = (client, server) else {
@@ -516,7 +520,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
       server.look();
     }
     // It leaves at any moment, and more often at one at which something of its own waits.
-    let owes = server.tried.conn.life.next().is_some();
+    let owes = server.tried.conn.life.next_small().is_some();
     let is_full = server.full_until > now;
     let seldom = match (owes, now >= last) {
       (true, _) if is_full => 20,
@@ -542,7 +546,7 @@ fn run(seed: u64, is_watched: bool) -> Run {
       }
     }
     // More often when its first `AWAY` has begun and something waits behind that.
-    let waits = server.tried.conn.life.next();
+    let waits = server.tried.conn.life.next_small();
     let is_behind = waits.is_some_and(|next| next != Next::Away);
     if server_leaves && !is_patient && rng.one_in(if is_behind { 2 } else { 10 }) {
       server.leave(now, now, Code::INTERNAL, &words_of(&mut rng));
@@ -807,7 +811,7 @@ fn look_at(frames: &[(Kind, u64)], side: Side) {
 }
 
 /// The seeds of this run of the tests.
-fn seeds() -> core::ops::Range<u64> {
+pub(super) fn seeds() -> core::ops::Range<u64> {
   let number = |name| std::env::var(name).ok()?.parse().ok();
   if let Some(seed) = number("GRAPHRPC_SEED") {
     return seed..seed + 1;
@@ -816,7 +820,7 @@ fn seeds() -> core::ops::Range<u64> {
 }
 
 /// Says which seed it was when a run fails.
-struct Seed(u64);
+pub(super) struct Seed(pub(super) u64);
 
 impl Drop for Seed {
   fn drop(&mut self) {
@@ -858,7 +862,7 @@ fn life_from_a_seed() {
     assert!(in_order > 200, "{in_order} runs came to an end in order");
     assert!(compared > 200, "{compared} runs were compared");
     assert!(
-      !taken.contains(&0),
+      !taken[..LIFE_MARKS].contains(&0),
       "no seed has taken one of the rare ways"
     );
   }

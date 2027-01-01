@@ -3,7 +3,8 @@
 use core::time::Duration;
 
 use crate::{
-  Budget, Memory, NoMemory, Plain,
+  Budget, Call, Fair, Memory, NoMemory, Plain, Sender, Turns,
+  frame::Number,
   memory::{Own, Table},
 };
 
@@ -23,6 +24,95 @@ fn a_budget_is_one_sum() {
   assert_eq!(one.take(4), Ok(()));
   assert_eq!(one.take(usize::MAX), Err(NoMemory));
   assert_eq!(one.taken(), 10);
+}
+
+#[test]
+fn budget_growing_inline_owner_and_tight() {
+  let mut budget = Budget::new(100);
+  assert!(!budget.is_tight(0));
+
+  // Inline item (<= 30 octets on 64-bit): count returns immediately on `whole`.
+  let mut g = budget.begin(10, 50).unwrap();
+  assert_eq!(budget.taken(), 10);
+  budget.add(&mut g, b"0123456789").unwrap();
+  assert_eq!(budget.taken(), 10);
+  let small = budget.whole(g).unwrap();
+  assert_eq!(small.as_ref(), b"0123456789");
+  assert_eq!(budget.taken(), 0);
+
+  // Larger item (> 30 octets): stays counted with its block until the last clone drops.
+  let mut g = budget.begin(20, 80).unwrap();
+  assert_eq!(budget.taken(), 20);
+  budget.add(&mut g, &[b'a'; 20]).unwrap();
+  assert_eq!(budget.taken(), 20);
+  // Doubles from 20 -> 40, capped at most (80).
+  budget.add(&mut g, &[b'b'; 20]).unwrap();
+  assert_eq!(budget.taken(), 40);
+  let block = 7 * size_of::<usize>();
+  let large = budget.whole(g).unwrap();
+  assert_eq!(budget.taken(), 40 + block);
+  let clone = large.clone();
+  drop(large);
+  assert_eq!(budget.taken(), 40 + block);
+  drop(clone);
+  assert_eq!(budget.taken(), 0);
+
+  // Without memory for the block there is no item, and nothing stays counted.
+  let mut g = budget.begin(50, 50).unwrap();
+  budget.add(&mut g, &[b'c'; 50]).unwrap();
+  budget.take(1).unwrap();
+  assert_eq!(budget.whole(g).unwrap_err(), NoMemory);
+  assert_eq!(budget.taken(), 1);
+  budget.back(1);
+
+  // Dropping a Growing before `whole` returns its count.
+  let mut g = budget.begin(25, 60).unwrap();
+  budget.add(&mut g, &[b'x'; 25]).unwrap();
+  assert_eq!(budget.taken(), 25);
+  drop(g);
+  assert_eq!(budget.taken(), 0);
+
+  // Tight at nine tenths (90 / 100), not at 89 / 100.
+  budget.take(89).unwrap();
+  assert!(!budget.is_tight(0));
+  budget.take(1).unwrap();
+  assert!(budget.is_tight(0));
+
+  // With tables of 50 octets there are 50 others, of which 45 are nine tenths.
+  assert!(!budget.is_tight(50));
+  budget.take(4).unwrap();
+  assert!(!budget.is_tight(50));
+  budget.take(1).unwrap();
+  assert!(budget.is_tight(50));
+
+  budget.back(95);
+  assert!(!budget.is_tight(0));
+}
+
+#[test]
+fn fair_turns_round_robin_and_returns_memory() {
+  let budget = Budget::new(usize::MAX);
+  let mut fair = Fair::new(budget.clone());
+  let c1 = Sender::Call(Call::new(Number::new(2).unwrap(), 0));
+  let c2 = Sender::Call(Call::new(Number::new(4).unwrap(), 1));
+  let c3 = Sender::Call(Call::new(Number::new(6).unwrap(), 2));
+  fair.enter(c1).unwrap();
+  fair.enter(c2).unwrap();
+  fair.enter(c3).unwrap();
+  // Duplicate enter is idempotent.
+  fair.enter(c2).unwrap();
+  assert!(budget.taken() > 0);
+
+  assert_eq!(fair.next(&mut |_| true), Some(c1));
+  assert_eq!(fair.next(&mut |_| true), Some(c2));
+  // Skip blocked sender c3 and pick c1.
+  assert_eq!(fair.next(&mut |s| s != c3), Some(c1));
+  assert_eq!(fair.next(&mut |_| true), Some(c3));
+  fair.leave(c2);
+  assert_eq!(fair.next(&mut |_| true), Some(c1));
+  assert_eq!(fair.next(&mut |_| true), Some(c3));
+  drop(fair);
+  assert_eq!(budget.taken(), 0);
 }
 
 #[test]
