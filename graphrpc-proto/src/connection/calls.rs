@@ -1417,16 +1417,7 @@ impl<P: Parts> Life<P> {
           return;
         };
         match state {
-          CallState::Answerer(Answerer::Asked) => {
-            self
-              .table
-              .set_state(idx, CallState::Answerer(Answerer::Enough));
-            self.end_recv_half(idx, true);
-            if let Some(slot) = self.table.slot_mut(idx) {
-              slot.owes_stop = Some(code);
-            }
-            self.table.sync_small(idx);
-          }
+          CallState::Answerer(Answerer::Asked) => self.stop_request(idx, code),
           CallState::Answerer(Answerer::Over) => {
             self.end_recv_half(idx, true);
             self.try_free_place(idx);
@@ -1435,6 +1426,18 @@ impl<P: Parts> Life<P> {
         }
       }
     }
+  }
+
+  /// Ends an open request at a server, telling the caller to stop sending it.
+  fn stop_request(&mut self, idx: usize, code: Code) {
+    self
+      .table
+      .set_state(idx, CallState::Answerer(Answerer::Enough));
+    self.end_recv_half(idx, true);
+    if let Some(slot) = self.table.slot_mut(idx) {
+      slot.owes_stop = Some(code);
+    }
+    self.table.sync_small(idx);
   }
 
   /// A caller wants nothing more of a call that is over. What the peer is still told of it, and why,
@@ -1543,6 +1546,12 @@ impl<P: Parts> Life<P> {
         }),
       );
     } else {
+      if matches!(
+        self.table.slot(idx).map(|slot| slot.state),
+        Some(CallState::Answerer(Answerer::Asked))
+      ) {
+        self.stop_request(idx, Code::DONE);
+      }
       self.try_free_place(idx);
     }
   }

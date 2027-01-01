@@ -571,7 +571,10 @@ fn nothing_of_an_item_comes_behind_over() {
     assert_eq!(server.conn.take(call), Taken::Nothing);
   }
   assert_eq!(server.events(), []);
-  assert_eq!(server.says(at(0)), frame(END, 2, &[]));
+  assert_eq!(
+    server.says(at(0)),
+    [frame(STOP, 2, &[0]), frame(END, 2, &[])].concat()
+  );
 }
 
 #[test]
