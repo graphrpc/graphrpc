@@ -175,3 +175,27 @@ fn a_table_doubles_up_to_its_most() {
   }
   assert_eq!((table.len(), table.room(), own.octets()), (20, 20, 160));
 }
+
+#[test]
+fn an_item_in_many_frames_counts_what_it_holds() {
+  let block = 7 * size_of::<usize>();
+  let mut budget = Budget::new(200_000);
+  let mut item = budget.begin(16_384, 1 << 20).unwrap();
+  budget.add(&mut item, &[b'a'; 16_384]).unwrap();
+  budget.reserve(&mut item, 1).unwrap();
+  budget.add(&mut item, b"b").unwrap();
+  assert_eq!(budget.taken(), 32_768);
+  let whole = budget.whole(item).unwrap();
+  assert_eq!(budget.taken(), 16_385 + block);
+  assert_eq!(whole.as_ref().len(), 16_385);
+  assert_eq!(whole.as_ref().last(), Some(&b'b'));
+  drop(whole);
+
+  // Without memory for the move it is whole all the same, and counts what it has.
+  let mut item = budget.begin(16_384, 1 << 20).unwrap();
+  budget.add(&mut item, &[b'a'; 16_385]).unwrap();
+  budget.take(200_000 - 32_768 - 16_384).unwrap();
+  let whole = budget.whole(item).unwrap();
+  assert_eq!(budget.taken(), 200_000 - 16_384 + block);
+  assert_eq!(whole.as_ref().len(), 16_385);
+}

@@ -1,0 +1,72 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+
+const SIZE: u32 = 65_536;
+
+#[test]
+fn a_frame_costs_its_body_and_32_octets() {
+  let mut window = Window::new(SIZE);
+  assert_eq!(window.spend(0), Ok(32));
+  assert_eq!(window.spend(1_000), Ok(1_032));
+  assert_eq!(window.open(), SIZE - 1_064);
+}
+
+#[test]
+fn a_frame_without_room_breaks_a_rule() {
+  let mut window = Window::new(SIZE);
+  assert_eq!(window.spend(SIZE - 31), Err(Code::PROTOCOL));
+  assert_eq!(window.spend(u32::MAX), Err(Code::PROTOCOL));
+  assert_eq!(window.spend(SIZE - 32), Ok(SIZE));
+  assert_eq!(window.spend(0), Err(Code::PROTOCOL));
+}
+
+#[test]
+fn room_goes_in_steps_of_half_the_size() {
+  let mut window = Window::new(SIZE);
+  assert_eq!(window.spend(32_735), Ok(32_767));
+  assert!(!window.back(32_767));
+  assert!(!window.is_due());
+  assert!(window.adds_up(0));
+
+  assert_eq!(window.spend(0), Ok(32));
+  assert!(window.back(32));
+  assert_eq!((window.granted(), window.open()), (32_799, SIZE));
+  assert!(window.adds_up(0));
+}
+
+#[test]
+fn what_is_granted_while_one_waits_is_added_to_it_and_behind_its_first_octet_to_the_next() {
+  let mut window = Window::new(SIZE);
+  let cost = window.spend(40_000).unwrap();
+  assert!(window.back(cost));
+  let cost = window.spend(33_000).unwrap();
+  assert!(!window.back(cost), "it is due already");
+  assert_eq!(window.granted(), 40_032 + 33_032);
+
+  window.room_begins();
+  assert!(!window.is_due());
+  let cost = window.spend(50_000).unwrap();
+  assert!(window.back(cost));
+  assert_eq!(window.granted(), 50_032);
+}
+
+#[test]
+fn nothing_comes_back_to_a_direction_that_has_ended() {
+  let mut window = Window::new(SIZE);
+  let cost = window.spend(40_000).unwrap();
+  assert!(window.back(cost));
+  window.close();
+  assert!(!window.is_due() && !window.back(SIZE));
+  assert!(!window.is_due() && window.adds_up(0));
+}
+
+#[test]
+fn the_largest_size_adds_up() {
+  let mut window = Window::new(u32::MAX);
+  let cost = window.spend(u32::MAX - 32).unwrap();
+  assert_eq!((cost, window.open()), (u32::MAX, 0));
+  assert!(window.adds_up(u32::MAX));
+  assert!(window.back(cost));
+  assert!(window.adds_up(0));
+}
