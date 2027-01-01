@@ -44,10 +44,15 @@ impl Window {
   ///
   /// # Errors
   ///
-  /// `PROTOCOL` when the peer had no room for it.
+  /// `PROTOCOL` when the peer had no room for it. What is granted is none as long as the `ROOM` that
+  /// says it has not begun to go.
   pub(crate) fn spend(&mut self, length: u32) -> Result<u32, Code> {
     let cost = length.checked_add(FRAME_OVERHEAD).ok_or(Code::PROTOCOL)?;
-    self.open = self.open.checked_sub(cost).ok_or(Code::PROTOCOL)?;
+    let told = self.open.saturating_sub(self.granted);
+    if cost > told {
+      return Err(Code::PROTOCOL);
+    }
+    self.open = self.open.saturating_sub(cost);
     Ok(cost)
   }
 
@@ -104,7 +109,9 @@ impl Window {
       .open
       .checked_add(self.owed)
       .and_then(|sum| sum.checked_add(held));
-    sum == Some(self.size) && (self.is_closed() || self.owed < self.size.div_ceil(2))
+    sum == Some(self.size)
+      && self.granted <= self.open
+      && (self.is_closed() || self.owed < self.size.div_ceil(2))
   }
 
   #[cfg(any(feature = "simulation", test))]

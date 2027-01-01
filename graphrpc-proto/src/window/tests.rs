@@ -3,6 +3,7 @@
 use super::*;
 
 const SIZE: u32 = 65_536;
+const HALF: u32 = SIZE / 2;
 
 #[test]
 fn a_frame_costs_its_body_and_32_octets() {
@@ -38,17 +39,34 @@ fn room_goes_in_steps_of_half_the_size() {
 #[test]
 fn what_is_granted_while_one_waits_is_added_to_it_and_behind_its_first_octet_to_the_next() {
   let mut window = Window::new(SIZE);
-  let cost = window.spend(40_000).unwrap();
+  let cost = window.spend(HALF - 32).unwrap();
   assert!(window.back(cost));
-  let cost = window.spend(33_000).unwrap();
+  let cost = window.spend(HALF - 32).unwrap();
   assert!(!window.back(cost), "it is due already");
-  assert_eq!(window.granted(), 40_032 + 33_032);
+  assert_eq!(window.granted(), SIZE);
 
   window.room_begins();
   assert!(!window.is_due());
   let cost = window.spend(50_000).unwrap();
   assert!(window.back(cost));
   assert_eq!(window.granted(), 50_032);
+}
+
+#[test]
+fn what_is_granted_is_no_room_before_it_begins_to_go() {
+  let mut window = Window::new(SIZE);
+  let cost = window.spend(40_000).unwrap();
+  assert!(window.back(cost));
+  let left = SIZE - 40_032;
+  assert_eq!(window.spend(left - 31), Err(Code::PROTOCOL));
+  assert_eq!(window.spend(left - 32), Ok(left));
+  assert_eq!(window.spend(0), Err(Code::PROTOCOL));
+  assert!(window.adds_up(left));
+
+  window.room_begins();
+  assert_eq!(window.spend(40_001), Err(Code::PROTOCOL));
+  assert_eq!(window.spend(40_000), Ok(40_032));
+  assert_eq!(window.spend(0), Err(Code::PROTOCOL));
 }
 
 #[test]

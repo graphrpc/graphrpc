@@ -227,17 +227,71 @@ fn room_goes_in_steps_of_half_a_window_and_a_second_grant_joins_the_first() {
   server.hears(at(0), &frame(ITEM_PIECE, 2, FULL));
   assert_eq!(rooms(&server.says(at(0))), [(0, 2 * COST), (2, 2 * COST)]);
 
-  // Two steps before an octet goes are one `ROOM` for each.
+  // Two steps before an octet goes are one `ROOM` for each. They are all that the peer may send.
+  let quarter = &[7; 16_352];
+  server.hears(at(0), &open(4));
   for _ in 0..4 {
-    server.hears(at(0), &frame(ITEM_PIECE, 2, FULL));
+    server.hears(at(0), &frame(ITEM_PIECE, 2, quarter));
   }
   // Of the first one an octet goes: what is granted behind it is the next one's.
   let (mut said, _) = server.output(at(0), 1);
   for _ in 0..2 {
-    server.hears(at(0), &frame(ITEM_PIECE, 2, FULL));
+    server.hears(at(0), &frame(ITEM_PIECE, 4, quarter));
   }
   said.extend(server.says(at(0)));
-  assert_eq!(rooms(&said), [(0, 4 * COST), (0, 2 * COST), (2, 6 * COST)]);
+  assert_eq!(
+    rooms(&said),
+    [(0, LEAST), (0, LEAST / 2), (2, LEAST), (4, LEAST / 2)]
+  );
+}
+
+/// The body of the last frame that a window of the least size has room for behind three whole ones.
+const LAST_THAT_FITS: usize = (LEAST - 3 * COST - 32) as usize;
+
+/// Frames of this kind use up a window of the least size at a side that `new` has just opened.
+fn overdraws<R: Role>(new: impl Fn() -> Tried<R>, kind: u8) {
+  let three = frame(kind, 2, FULL).repeat(3);
+  let fits = frame(kind, 2, &FULL[..LAST_THAT_FITS]);
+  let one_more = frame(kind, 2, &FULL[..LAST_THAT_FITS + 1]);
+  let is_cut = |mut tried: Tried<R>, octets: &[u8]| {
+    let _ = tried.offer(at(0), octets);
+    let _ = tried.says(at(0));
+    let events = tried.events();
+    assert_eq!(events.last(), Some(&Event::Closed(Code::PROTOCOL)));
+  };
+
+  // Before the first octet of the `ROOM` the last octet fits, and one more does not.
+  let mut tried = new();
+  tried.hears(at(0), &three);
+  tried.hears(at(0), &fits);
+  is_cut(tried, &frame(kind, 2, b"x"));
+  let mut tried = new();
+  tried.hears(at(0), &three);
+  is_cut(tried, &one_more);
+
+  // Behind it both do.
+  let mut tried = new();
+  tried.hears(at(0), &three);
+  let (said, _) = tried.output(at(0), 1);
+  assert_eq!(said, [ROOM]);
+  tried.hears(at(0), &one_more);
+  tried.hears(at(0), &frame(kind, 2, b"x"));
+}
+
+#[test]
+fn room_that_has_not_begun_to_go_is_none() {
+  // Of the connection: no call has a part in an event.
+  overdraws(|| pair(QUIET_CLIENT, QUIET).0, EVENT);
+
+  // Of a call, beside which the connection has more than enough.
+  let new = || {
+    let mut limits = LEAST_ROOMS;
+    limits.room_of_all = 1 << 20;
+    let mut server = open_server_with(with(limits));
+    server.hears(at(0), &open(2));
+    server
+  };
+  overdraws(new, ITEM_PIECE);
 }
 
 #[test]
