@@ -1,10 +1,11 @@
 //! The room of both sides: what comes is counted and given back, and what the peer gives is used.
 
 use crate::{
-  Parts, Sender, Turns,
+  Instant, Parts, Sender, Turns,
   call::Does,
   frame::{Kind, Number, Room},
   record::Code,
+  table::NEED_OF_ANY,
 };
 
 use super::{
@@ -52,6 +53,9 @@ impl<P: Parts> Life<P> {
     }
     if number.is_connection() {
       self.send_conn_room = self.send_conn_room.checked_add(add).ok_or(Code::PROTOCOL)?;
+      if self.send_conn_room >= NEED_OF_ANY {
+        self.short_since = None;
+      }
       self.is_held = false;
       return Ok(());
     }
@@ -82,5 +86,59 @@ impl<P: Parts> Life<P> {
     self.is_held = false;
     self.table.sync_ready(idx);
     Ok(())
+  }
+
+  // ---- who waits for room, and for how long
+
+  /// The first octet of a frame goes that costs so much of the room of the connection.
+  pub(super) fn takes_conn_room(&mut self, cost: u32) {
+    self.send_conn_room = self.send_conn_room.saturating_sub(cost);
+    if self.send_conn_room < NEED_OF_ANY && self.short_since.is_none() {
+      self.short_since = Some(self.now);
+      // From here on every call that has an item may wait.
+      self.looks_who_starves(self.now);
+    }
+  }
+
+  /// A frame of this call has begun, or nothing stands in front of its first item any more: what is
+  /// left of its items waits from now on.
+  pub(super) fn waits_from_now(&mut self, idx: usize) {
+    self.table.waits_from(idx, self.now);
+    self.notes_if_starving(idx);
+  }
+
+  /// The program has said what time it is: that holds for all that has begun to wait since it did so
+  /// last.
+  pub(super) fn times_who_waits(&mut self, now: P::Instant) {
+    while let Some(idx) = self.table.first_untimed() {
+      self.table.waits_from(idx, now);
+      self.notes_if_starving(idx);
+    }
+  }
+
+  fn notes_if_starving(&mut self, idx: usize) {
+    let slot = self.table.slot(idx);
+    if let Some(since) = slot.and_then(|slot| slot.starves_since(self.short_since)) {
+      self.looks_who_starves(since);
+    }
+  }
+
+  fn looks_who_starves(&mut self, since: P::Instant) {
+    if let Some(at) = since.checked_add_duration(self.limits.slow) {
+      self.note_call_due(at);
+    }
+  }
+
+  #[cfg(any(feature = "simulation", test))]
+  pub(super) fn knows_who_starves(&self) -> bool {
+    let places = (0..self.table.positions()).filter_map(|at| self.table.at_position(at));
+    let mut open = places
+      .filter_map(|idx| self.table.slot(idx))
+      .filter(|slot| !slot.state.is_over());
+    open.all(|slot| {
+      let since = slot.starves_since(self.short_since);
+      let at = since.and_then(|since| since.checked_add_duration(self.limits.slow));
+      at.is_none_or(|at| self.call_due.is_some_and(|due| due <= at))
+    })
   }
 }

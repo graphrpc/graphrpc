@@ -77,6 +77,13 @@ pub struct Limits {
   /// `stuck` together.
   pub stuck: Duration,
 
+  /// How long an item may wait without one octet of it going, since the peer gives no room. Then the
+  /// call ends with [`SLOW`](crate::record::Code::SLOW).
+  ///
+  /// It is so for a call that has no time of its own, such as a subscription. Every other one waits
+  /// until its time is over.
+  pub slow: Duration,
+
   /// How long a call may run at a server when the caller says no shorter time. `None`: no limit.
   ///
   /// When that time, or the caller's, is over, the call ends with
@@ -109,6 +116,7 @@ impl Limits {
     quiet: Duration::from_secs(25),
     answer: Duration::from_secs(10),
     stuck: Duration::from_secs(30),
+    slow: Duration::from_secs(30),
     time: Some(Duration::from_secs(30)),
   };
 

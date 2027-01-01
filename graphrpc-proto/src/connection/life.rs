@@ -160,7 +160,7 @@ pub(super) struct Life<P: Parts> {
   /// That time is over and the calls have ended. What waits to be written still goes, until the last
   /// time.
   pub(super) is_past_leaving: bool,
-  /// Lower bound of open call deadlines.
+  /// No call is over by its time, or for want of room, before this moment.
   pub(super) call_due: Option<P::Instant>,
   pub(super) patience: Patience,
   /// So many `STOP`s for a call that is over cost nothing: one for each `OPEN` that this side has read
@@ -184,6 +184,8 @@ pub(super) struct Life<P: Parts> {
 
   /// Connection-wide send room (from peer's `HELLO` + incoming `ROOM(0)`).
   pub(super) send_conn_room: u32,
+  /// Since when that is not enough for a frame of any item.
+  pub(super) short_since: Option<P::Instant>,
   /// The room of the connection towards this side (from our `HELLO`).
   pub(super) window: Window,
 
@@ -263,6 +265,7 @@ impl<P: Parts> Life<P> {
       peer_takes,
       theirs: None,
       send_conn_room: peer_takes.room_of_all,
+      short_since: None,
       window: Window::new(limits.room_of_all),
       calls: Numbers::new(Side::Client),
       assigned: Numbers::new(Side::Client),
@@ -1146,6 +1149,9 @@ impl<P: Parts> Life<P> {
     // Behind a call without a time `now` may lie far back, and nobody has asked the carrier since.
     let now = core::mem::take(&mut self.is_told).then_some(self.now);
     self.silence.waits(now, waits);
+    if let Some(now) = now {
+      self.times_who_waits(now);
+    }
   }
 
   /// A side that leaves has come to its end when no call is open and nothing waits to be written. It
@@ -1285,7 +1291,7 @@ impl<P: Parts> Life<P> {
     }
   }
 
-  /// Lower bound of open call deadlines.
+  /// When to look which calls are over by their time, or for want of room.
   fn call_at(&self) -> Option<P::Instant> {
     self.call_due.filter(|_| self.is_open())
   }
@@ -1337,6 +1343,14 @@ impl<P: Parts> Life<P> {
       (
         self.own.octets() == asked,
         "what the connection has taken is what its buffers and tables have asked for",
+      ),
+      (
+        (self.send_conn_room < NEED_OF_ANY) == self.short_since.is_some(),
+        "it is known since when the connection has no room for an item",
+      ),
+      (
+        !self.is_open() || self.knows_who_starves(),
+        "whoever waits for room has a time at which that ends",
       ),
       (
         self.window.adds_up(0),
@@ -1484,6 +1498,7 @@ impl<P: Parts> Life<P> {
     }
 
     digest.number(u64::from(self.send_conn_room));
+    digest.moment(self.began, self.short_since);
     self.window.digest(digest);
     digest.number(self.calls.highest_or_zero().get());
     digest.number(self.assigned.highest_or_zero().get());

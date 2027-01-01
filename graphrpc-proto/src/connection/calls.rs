@@ -66,6 +66,7 @@ impl<P: Parts> Life<P> {
       slot.out.clear_all(&mut self.own);
       slot.owes_end = false;
     });
+    self.table.waits_from(idx, self.now);
     self.check_free();
     self.leave_turns(idx);
     self.table.sync_small(idx);
@@ -870,6 +871,7 @@ impl<P: Parts> Life<P> {
         // Its first item may go from here on.
         self.is_held = false;
         self.table.sync_ready(idx);
+        self.waits_from_now(idx);
       } else if slot.window.is_due() {
         slot.window.room_begins();
       } else if slot.owes_stop.is_some() {
@@ -950,7 +952,7 @@ impl<P: Parts> Life<P> {
     })??;
     let len = piece.end.saturating_sub(piece.start);
     let frame = Frame::numbered(piece.kind, number.raw(), Few::new(), len)?;
-    self.send_conn_room = self.send_conn_room.saturating_sub(piece.cost);
+    self.takes_conn_room(piece.cost);
     self.check_free();
 
     let slot = self.table.slot_mut(idx)?;
@@ -971,6 +973,7 @@ impl<P: Parts> Life<P> {
     } else {
       self.leave_turns(idx);
     }
+    self.waits_from_now(idx);
     if piece.kind == Kind::ItemLast {
       self.own_end_goes(idx, Code::DONE);
     }
@@ -1005,23 +1008,35 @@ impl<P: Parts> Life<P> {
     self.table.mend_order();
   }
 
-  /// Ends every open call whose time is over, and finds out when the next one is due.
+  /// Ends every open call whose time is over, or which has waited for room for too long, and finds out
+  /// when the next one is due.
   pub(super) fn expire_calls(&mut self) {
     let (now, side) = (self.now, self.side);
+    let (short_since, slow) = (self.short_since, self.limits.slow);
     let mut next: Option<P::Instant> = None;
-    let mut is_any = false;
+    let (mut is_late, mut is_slow) = (false, false);
     self.end_open_calls(0, |slot| {
-      let at = slot.deadline?;
+      let (at, code) = match slot.deadline {
+        Some(at) => (at, Code::TIME),
+        None => {
+          let since = slot.starves_since(short_since)?;
+          (since.checked_add_duration(slow)?, Code::SLOW)
+        }
+      };
       if at > now {
         next = Some(next.map_or(at, |next| next.min(at)));
         return None;
       }
-      is_any = true;
-      Some(EndCall::of_machine(side, Code::TIME))
+      is_late |= code == Code::TIME;
+      is_slow |= code == Code::SLOW;
+      Some(EndCall::of_machine(side, code))
     });
     self.call_due = next;
-    if is_any {
+    if is_late {
       self.marks.set(Mark::CallTimedOut);
+    }
+    if is_slow {
+      self.marks.set(Mark::CallSlow);
     }
   }
 
@@ -1287,14 +1302,15 @@ impl<P: Parts> Life<P> {
       });
     };
     let len = octets.as_ref().len();
-    let (is_closed, enters) = match self.table.slot(idx) {
+    let (is_closed, is_first, enters) = match self.table.slot(idx) {
       // Behind another item it changes nothing: for that one the call is in the turns, or has no
       // room.
       Some(slot) => (
         slot.state.is_over() || slot.send_closed,
+        slot.out.is_empty(),
         slot.out.is_empty() && need_of(len) <= slot.send_room,
       ),
-      None => (true, false),
+      None => (true, false, false),
     };
     if is_closed {
       return Err(Back {
@@ -1346,6 +1362,9 @@ impl<P: Parts> Life<P> {
     }
     if len == 0 {
       self.marks.set(Mark::CallEmptyItem);
+    }
+    if is_first && (!enters || self.short_since.is_some()) {
+      self.table.waits_untimed(idx);
     }
     self.is_held = false;
     self.table.sync_ready(idx);
