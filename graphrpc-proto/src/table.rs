@@ -963,6 +963,13 @@ impl<P: Parts> CallTable<P> {
     self.waiting >= self.most_of_all
   }
 
+  /// Whether the sum has come down to three quarters of `given_of_all`, waking every call waiting
+  /// for it. The threshold is at least 1 so a limit of 1 still wakes at 0.
+  const fn sum_wakes_all(&self) -> bool {
+    let below = self.most_of_all.saturating_sub(self.most_of_all >> 2);
+    self.waiting < if below == 0 { 1 } else { below }
+  }
+
   /// Whether no item is taken now for this call. Its program is told then when one is.
   ///
   /// A call of which nothing waits may always give one item, whatever the sum of all calls is;
@@ -1009,7 +1016,8 @@ impl<P: Parts> CallTable<P> {
       self.leave(Row::Again, idx);
       self.raise_event(idx, EVT_AGAIN);
     }
-    while !self.is_full()
+    // All are told together, so not before a quarter of the sum has gone.
+    while self.sum_wakes_all()
       && let Some(idx) = self.first_in(Row::Again)
     {
       self.leave(Row::Again, idx);
@@ -1227,7 +1235,7 @@ impl<P: Parts> CallTable<P> {
         ));
       }
       if slot.wants_again && slot.out.waiting() < self.most_of_one
-        || slot.in_again.is_in && (slot.out.is_empty() || !self.is_full())
+        || slot.in_again.is_in && (slot.out.is_empty() || self.sum_wakes_all())
       {
         return Err(crate::connection::Broken::new(
           "nobody waits to give where an item would be taken",

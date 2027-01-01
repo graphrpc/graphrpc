@@ -1165,3 +1165,185 @@ fn sixty_four_unread_subscriptions_do_not_block_a_query_answer() {
   client.conn.check().unwrap();
   server.conn.check().unwrap();
 }
+
+#[test]
+fn given_of_all_zero_and_one_never_forget_a_waiting_call() {
+  for given_of_all in [0u32, 1u32] {
+    let limits = Limits {
+      given: 10_000,
+      given_of_all,
+      ..QUIET
+    };
+    let (mut client, mut server) = pair(QUIET_CLIENT, limits);
+    let mut pairs = Vec::new();
+    for _ in 0..4 {
+      pairs.push(subscribed(&mut client, &mut server));
+    }
+    let _ = (client.events(), server.events());
+
+    // Each call gives one item (allowed on empty queue) and hits `Full` on the second by the sum.
+    for &(_, s_call) in &pairs {
+      server.conn.give(s_call, bytes(&[1; 100]), false).unwrap();
+      let back = server
+        .conn
+        .give(s_call, bytes(&[2; 100]), false)
+        .unwrap_err();
+      assert_eq!(back.why, Refused::Full, "given_of_all={given_of_all}");
+      server.conn.check().unwrap();
+    }
+
+    // Drain in small pieces; every waiting call must hear `Again` and finish.
+    let mut woken = vec![false; pairs.len()];
+    loop {
+      let (out, _) = server.output(at(0), 200);
+      server.conn.check().unwrap();
+      if !out.is_empty() {
+        client.hears(at(0), &out);
+      }
+      for event in server.events() {
+        if let Event::Again(call) = event
+          && let Some(pos) = pairs.iter().position(|&(_, s)| s == call)
+        {
+          woken[pos] = true;
+          server.conn.give(call, bytes(&[2; 100]), true).unwrap();
+        }
+      }
+      let back = client.says(at(0));
+      if !back.is_empty() {
+        server.hears(at(0), &back);
+      }
+      if out.is_empty() && back.is_empty() {
+        break;
+      }
+    }
+    assert!(
+      woken.iter().all(|&w| w),
+      "given_of_all={given_of_all}: woken={woken:?}"
+    );
+    for &(c_call, s_call) in &pairs {
+      assert!(matches!(client.conn.take(c_call), Taken::Item(_)));
+      assert!(matches!(client.conn.take(c_call), Taken::Item(_)));
+      assert_eq!(client.conn.take(c_call), Taken::End);
+      server.conn.over(s_call);
+    }
+    client.conn.check().unwrap();
+    server.conn.check().unwrap();
+  }
+}
+
+#[test]
+fn sum_wakes_all_only_at_three_quarters() {
+  // `given_of_all = 40_000`, so the sum wakes waiting calls only below `30_000`.
+  let (mut client, mut server) = pair(QUIET_CLIENT, giving(100_000, 40_000));
+  let (_, a) = subscribed(&mut client, &mut server);
+  let (_, b) = subscribed(&mut client, &mut server);
+  let _ = (client.events(), server.events());
+  server.conn.give(a, bytes(&[1; 25_000]), false).unwrap();
+  server.conn.give(b, bytes(&[2; 25_000]), false).unwrap();
+  let back = server.conn.give(b, bytes(&[3; 100]), false).unwrap_err();
+  assert_eq!(back.why, Refused::Full);
+  server.conn.check().unwrap();
+
+  // One 16 KiB piece of `a` brings `waiting` to 33,680: below 40,000, still above 30,000.
+  let (said, _) = server.output(at(0), 16_384);
+  assert_eq!(said.len(), 16_384);
+  assert!(server.conn.life.table.waiting() < 40_000);
+  assert!(server.conn.life.table.waiting() >= 30_000);
+  server.conn.check().unwrap();
+  assert_eq!(
+    server.events(),
+    [],
+    "must not wake before waiting drops below three quarters of given_of_all"
+  );
+
+  // One more piece drops `waiting` below 30,000 and wakes `b`.
+  let (said, _) = server.output(at(0), 16_384);
+  assert!(!said.is_empty());
+  assert!(server.conn.life.table.waiting() < 30_000);
+  server.conn.check().unwrap();
+  assert_eq!(server.events(), [Event::Again(b)]);
+}
+
+#[test]
+fn one_thousand_twenty_four_streams_do_not_wake_all_on_every_16k_output() {
+  let server_limits = Limits {
+    calls: 1_024,
+    quiet: Duration::from_secs(1_000_000),
+    ..Limits::SERVER
+  };
+  let client_limits = Limits {
+    quiet: Duration::from_secs(1_000_000),
+    ..Limits::CLIENT
+  };
+  let (mut client, mut server) = pair(client_limits, server_limits);
+  let mut calls = Vec::with_capacity(1_024);
+  for _ in 0..1_024 {
+    let c_call = client
+      .conn
+      .open(at(0), &sub_head(1, None), bytes(b"ask"), true)
+      .unwrap();
+    let out = client.says(at(0));
+    server.hears(at(0), &out);
+    let s_call = opened(&mut server);
+    assert!(server.conn.begin(s_call));
+    let _ = (server.conn.take(s_call), server.conn.take(s_call));
+    calls.push((c_call, s_call));
+  }
+  let _ = (client.events(), server.events());
+
+  let item = bytes(&[7; 1_000]);
+  // Fill round-robin so every call queues ~16 items right up to `given_of_all` (16 MiB) and all
+  // 1,024 stand waiting for `Again`.
+  loop {
+    let mut any = false;
+    for &(_, s_call) in &calls {
+      match server.conn.give(s_call, item.clone(), false) {
+        Ok(()) => any = true,
+        Err(back) => assert_eq!(back.why, Refused::Full),
+      }
+    }
+    if !any {
+      break;
+    }
+  }
+  assert!(server.conn.life.table.waiting() >= u64::from(Limits::SERVER.given_of_all));
+
+  const OUTPUTS: usize = 300;
+  let mut agains = 0usize;
+  for _ in 0..OUTPUTS {
+    let (out, _) = server.output(at(0), 16_384);
+    assert!(!out.is_empty());
+    client.hears(at(0), &out);
+    for event in client.events() {
+      if let Event::Something(c_call) = event {
+        while matches!(client.conn.take(c_call), Taken::Item(_)) {}
+      }
+    }
+    let back = client.says(at(0));
+    if !back.is_empty() {
+      server.hears(at(0), &back);
+    }
+    for event in server.events() {
+      if let Event::Again(s_call) = event {
+        agains += 1;
+        loop {
+          match server.conn.give(s_call, item.clone(), false) {
+            Ok(()) => {}
+            Err(back) => {
+              assert_eq!(back.why, Refused::Full);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  assert!(agains > 0, "streaming calls must keep refilling");
+  assert!(
+    agains < OUTPUTS * 64,
+    "expected << 1,024 Agains per 16 KiB output, got {agains} across {OUTPUTS} outputs ({:.1}/output)",
+    agains as f64 / OUTPUTS as f64
+  );
+  client.conn.check().unwrap();
+  server.conn.check().unwrap();
+}
