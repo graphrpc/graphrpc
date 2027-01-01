@@ -14,14 +14,15 @@ use crate::{
 use super::{
   BUSY_2, CLIENT_FIRST, FLAVORS, NANO, OPEN_2, Refusing, SCHEMA, SERVER_FIRST,
   SERVER_FIRST_FOR_AN_HOUR, Tried, all, at, client_options, has_ended, hex, new_client, new_server,
-  open_client, open_server, open_server_with, plain, server_options,
+  open_client, open_server, open_server_with, plain, server_options, tight_plain, tight_server,
+  tight_server_with,
 };
 
 const PING: &str = "0f0008 0100000000000000";
 const PONG: &str = "100008 0100000000000000";
 
 /// An `AWAY` with nothing but its two numbers.
-fn away(code: Code) -> Vec<u8> {
+pub(super) fn away(code: Code) -> Vec<u8> {
   vec![0x11, 0, 2, 0, code.raw() as u8]
 }
 
@@ -29,21 +30,21 @@ fn words() -> AwayWords<'static> {
   AwayWords::default()
 }
 
-fn open(call: u64) -> Vec<u8> {
+pub(super) fn open(call: u64) -> Vec<u8> {
   let mut octets = vec![2];
   octets.extend(varint(call));
   octets.extend(hex("06 080410b0ea01"));
   octets
 }
 
-fn busy(call: u64) -> Vec<u8> {
+pub(super) fn busy(call: u64) -> Vec<u8> {
   let mut octets = vec![7];
   octets.extend(varint(call));
   octets.extend(hex("04 080b1001"));
   octets
 }
 
-fn varint(mut number: u64) -> Vec<u8> {
+pub(super) fn varint(mut number: u64) -> Vec<u8> {
   let mut octets = vec![];
   while number > 0x7f {
     octets.push(number as u8 | 0x80);
@@ -122,7 +123,7 @@ fn limits_are_raised_to_the_least() {
 
 /// What the program of a server hears and says, whatever the cuts: `octets` come in these pieces.
 fn told_to_a_server(pieces: &[&[u8]]) -> (Vec<Event>, Vec<u8>, Left) {
-  let mut server = new_server();
+  let mut server = Tried::new(server_options(), PipeKind::Octets, tight_plain()).unwrap();
   let mut events = vec![];
   for piece in pieces {
     let took = server.offer(at(0), piece);
@@ -743,7 +744,7 @@ fn silent_has_one_end() {
       server
     }),
     ("`away`", "", || {
-      let mut server = open_server();
+      let mut server = tight_server();
       server.hears(at(35), &all(&[PING, OPEN_2]));
       server.conn.away(at(35), at(60), Code::SILENT, &words());
       server
@@ -806,7 +807,7 @@ fn octets_that_are_offered_again() {
   let held = || {
     let calls = MOST_REFUSALS as u64 + 1;
     let opens: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
-    let mut server = open_server();
+    let mut server = tight_server();
     let took = server.offer(at(0), &opens);
     assert_eq!((opens.len() - took.octets, took.then), (6, Then::NotYet));
     // The `PING` goes, and nothing behind it.
@@ -900,7 +901,7 @@ fn a_ping_in_pieces() {
   let calls = MOST_REFUSALS as u64 + 1;
   let mut octets: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
   octets.extend(&ping);
-  let mut server = open_server();
+  let mut server = tight_server();
   let took = server.offer(at(0), &octets);
   assert_eq!((octets.len() - took.octets, took.then), (17, Then::NotYet));
   let _ = server.says(at(21));
@@ -950,7 +951,7 @@ fn each_ping_has_one_answer() {
   let calls = MOST_REFUSALS as u64 + 1;
   let mut octets: Vec<u8> = (1..=calls).flat_map(|n| open(2 * n)).collect();
   octets.extend([numbered(0x10, 1), numbered(0x10, 1)].concat());
-  let mut waiting = open_server();
+  let mut waiting = tight_server();
   let took = waiting.offer(at(0), &octets);
   assert_eq!((octets.len() - took.octets, took.then), (28, Then::NotYet));
   waiting.run(at(25));
@@ -1018,10 +1019,12 @@ fn the_budget() {
     ("a kind that is passed over", "920702 0102"),
     ("a small piece", "030201 00"),
   ];
+  // The first `STOP` for a call may have crossed its end.
+  let refused = all(&[OPEN_2, "080201 00"]);
   for (what, octets) in useless {
     let octets = hex(octets);
-    let mut server = open_server();
-    server.hears(at(0), &hex(OPEN_2));
+    let mut server = tight_server();
+    server.hears(at(0), &refused);
     let _ = server.says(at(0));
     for count in 0..MOST_USELESS {
       assert_eq!(
@@ -1036,8 +1039,8 @@ fn the_budget() {
     has_ended(&mut server, at(0), Ending::Linger, Code::FLOOD);
 
     // Ten seconds give ten back.
-    let mut server = open_server();
-    server.hears(at(0), &hex(OPEN_2));
+    let mut server = tight_server();
+    server.hears(at(0), &refused);
     let _ = server.says(at(0));
     for _ in 0..MOST_USELESS {
       server.hears(at(0), &octets);
@@ -1060,7 +1063,7 @@ fn the_budget() {
   assert_eq!(client.says(at(0)), away(Code::FLOOD));
 
   // What has a use, or is honest, costs nothing.
-  let mut server = open_server();
+  let mut server = tight_server();
   let free = all(&[
     "090002 8008",
     "090202 8008",
@@ -1122,12 +1125,12 @@ fn the_budget() {
 
 #[test]
 fn an_open_is_refused() {
-  let mut server = open_server();
+  let mut server = tight_server();
   server.hears(at(0), &hex(OPEN_2));
   assert_eq!(server.says(at(0)), hex(BUSY_2));
   assert_eq!(server.events(), []);
 
-  let mut server = open_server_with(ServerOptions {
+  let mut server = tight_server_with(ServerOptions {
     busy_after: Some(200),
     ..server_options()
   });
@@ -1135,7 +1138,7 @@ fn an_open_is_refused() {
   assert_eq!(server.says(at(0)), hex("070207 080b1001 18c801"));
 
   // Everything that a caller may say for a call that is over is dropped, whole or in pieces.
-  let mut server = open_server();
+  let mut server = tight_server();
   let rest = "030202 0102 040200 050201 00 060200 080201 00 090203 808008";
   server.hears(at(0), &all(&[OPEN_2, rest]));
   assert_eq!(server.says(at(0)), hex(BUSY_2));
@@ -1145,7 +1148,7 @@ fn an_open_is_refused() {
   assert_eq!(server.says_until(at(0)), (vec![], Left::Nothing));
 
   // Numbers may jump, and what lies between two of them is over.
-  let mut server = open_server();
+  let mut server = tight_server();
   let mut forty = open(40);
   forty.extend(hex("040600 042600 042800"));
   server.hears(at(0), &hex(OPEN_2));
@@ -1194,7 +1197,7 @@ fn an_open_is_refused() {
     ("a head that cannot be read", "020402 0904"),
   ];
   for (what, octets) in broken {
-    let mut server = open_server();
+    let mut server = tight_server();
     server.hears(at(0), &hex(OPEN_2));
     let _ = server.says(at(0));
     assert_eq!(
@@ -1235,7 +1238,7 @@ fn an_open_is_refused() {
 fn a_full_ring() {
   let most = MOST_REFUSALS as u64;
   let opens: Vec<u8> = (1..=most + 2).flat_map(|n| open(2 * n)).collect();
-  let mut server = open_server();
+  let mut server = tight_server();
   let took = server.offer(at(0), &opens);
   let behind = open(2 * (most + 2)).len();
   let held = open(2 * (most + 1)).len();
@@ -1255,7 +1258,7 @@ fn a_full_ring() {
   assert_eq!(server.says(at(0)), busy(2 * (most + 2)));
 
   // A server without places does not cut a caller who cannot know it.
-  let mut server = open_server();
+  let mut server = tight_server();
   for n in 1..=10_000 {
     server.hears(at(0), &open(2 * n));
     assert_eq!(server.says(at(0)), busy(2 * n));
@@ -1267,10 +1270,10 @@ fn a_full_ring() {
 fn a_row_that_was_refused_waits_for_a_refusal_to_go() {
   // The fourth asking is for the second step of the row, behind eight refusals.
   let budget = Budget::new(usize::MAX);
-  let parts = Refusing::new(budget, Some(4));
+  let parts = Refusing::with_tight(budget, Some(4), true);
   let mut server =
     Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts).unwrap();
-  let asked = |server: &Tried<Server, Refusing>| server.conn.life.own.parts().memory.asked;
+  let asked = |server: &Tried<Server, Refusing>| server.conn.life.own.parts().asked();
   server.hears(at(0), &hex(CLIENT_FIRST));
   server.conn.accept(at(0), None);
   let _ = server.says(at(0));
@@ -1343,7 +1346,7 @@ fn a_length_that_cannot_be_right() {
   };
   for length in borders {
     for (what, kind, number, least, longest) in from_a_client {
-      let mut server = open_server();
+      let mut server = tight_server();
       server.hears(at(0), &hex(OPEN_2));
       let _ = server.says(at(0));
       // No record is one octet, and `END` has nothing else.
@@ -1465,7 +1468,7 @@ fn leaving_in_order() {
   assert_eq!(client.events(), expected);
 
   // What waits goes first, and then the octets end. The words of the first one are said.
-  let mut server = open_server();
+  let mut server = tight_server();
   server.hears(at(1), &all(&[PING, OPEN_2]));
   let text = Some(&b"bye"[..]);
   server
@@ -1476,18 +1479,41 @@ fn leaving_in_order() {
   let end = Left::End(Ending::Linger);
   assert_eq!(server.says_until(at(1)), (expected, end));
 
-  // Until the earlier of the two times: what waits then is not said any more.
-  let mut server = open_server();
+  // Until the earlier of the two times, and what waits then still goes.
+  let mut server = tight_server();
   server.hears(at(1), &all(&[PING, OPEN_2]));
   server.conn.away(at(1), at(20), Code::DONE, &words());
   server.conn.away(at(1), at(31), Code::DONE, &words());
   assert_eq!(server.output(at(1), 8).0, hex("1100020000 100008"));
   assert_eq!(server.conn.due(), Some(at(20)));
-  server.run(at(20) - NANO);
-  assert_eq!(server.output(at(20) - NANO, 0).1, Left::More);
   server.run(at(20));
-  assert_eq!(server.says_until(at(20)), (hex("0100000000000000"), end));
+  let rest = all(&["0100000000000000", BUSY_2]);
+  assert_eq!(server.says_until(at(20)), (rest, end));
   has_ended(&mut server, at(20), Ending::Linger, Code::DONE);
+
+  // There is a last time, 30 s behind it, and neither a later `away` nor a carrier that takes an
+  // octet now and then moves it.
+  let limits = Limits {
+    quiet: at(200),
+    ..Limits::SERVER
+  };
+  let mut server = tight_server_with(ServerOptions {
+    limits,
+    ..server_options()
+  });
+  server.hears(at(1), &all(&[PING, OPEN_2]));
+  server.conn.away(at(1), at(10), Code::DONE, &words());
+  assert_eq!(server.output(at(1), 8).0, hex("1100020000 100008"));
+  server.run(at(10));
+  server.conn.away(at(15), at(60), Code::DONE, &words());
+  server.conn.away(at(15), at(15), Code::DONE, &words());
+  assert_eq!(server.output(at(20), 1), (vec![1], Left::More));
+  assert_eq!(server.conn.due(), Some(at(40)));
+  server.run(at(40) - NANO);
+  assert_eq!(server.output(at(40) - NANO, 0).1, Left::More);
+  server.run(at(40));
+  assert_eq!(server.says_until(at(40)), (hex("00000000000000"), end));
+  has_ended(&mut server, at(40), Ending::Linger, Code::DONE);
 
   // An `OPEN` that had begun before is dropped as well, on every path: with a body that comes whole,
   // or in pieces, or in pieces for which there is no memory.
@@ -1495,7 +1521,7 @@ fn leaving_in_order() {
   body.extend([b'f'; 29]);
   for (pieces, refuses) in [(33, None), (1, None), (1, Some(4))] {
     let budget = Budget::new(usize::MAX);
-    let parts = Refusing::new(budget, refuses);
+    let parts = Refusing::with_tight(budget, refuses, true);
     let mut server =
       Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts).unwrap();
     server.hears(at(0), &hex(CLIENT_FIRST));
@@ -1508,7 +1534,7 @@ fn leaving_in_order() {
       server.hears(at(0), piece);
     }
     // The fourth asking is the one for its body.
-    let asked = server.conn.life.own.parts().memory.asked;
+    let asked = server.conn.life.own.parts().asked();
     assert_eq!(asked, if pieces == 1 { 4 } else { 3 });
     let expected = (away(Code::DONE), Left::End(Ending::Linger));
     assert_eq!(server.says_until(at(0)), expected);
@@ -1516,7 +1542,7 @@ fn leaving_in_order() {
 
   // One that was refused before still gets its refusal, though most of it comes behind the `AWAY`:
   // here there was no memory for its body. It says only what is true, that the call has not begun.
-  let parts = Refusing::new(Budget::new(usize::MAX), Some(4));
+  let parts = Refusing::with_tight(Budget::new(usize::MAX), Some(4), true);
   let mut server =
     Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts).unwrap();
   server.hears(at(0), &hex(CLIENT_FIRST));
@@ -1531,21 +1557,22 @@ fn leaving_in_order() {
     (expected, Left::End(Ending::Linger))
   );
 
-  // A server that had said yes and could not write a single octet: the farewell alone goes, in place
-  // of the `HELLO`. A client goes without a word.
+  // A server that had said yes and could not write a single octet: all of it still goes behind the
+  // time to leave. So does what a client has to say.
   let mut server = new_server();
   server.hears(at(0), &hex(CLIENT_FIRST));
   server.conn.accept(at(0), None);
   server.conn.away(at(0), at(3), Code::DONE, &words());
   server.run(at(3));
-  let expected = all(&["00677270 1100020000"]);
+  let expected = [hex(SERVER_FIRST), away(Code::DONE)].concat();
   assert_eq!(server.says_until(at(3)), (expected, end));
 
   let mut client = new_client();
   client.hears(at(0), &hex(SERVER_FIRST));
   client.conn.away(at(0), at(3), Code::DONE, &words());
   client.run(at(3));
-  has_ended(&mut client, at(3), Ending::Close, Code::DONE);
+  let expected = [hex(CLIENT_FIRST), away(Code::DONE)].concat();
+  assert_eq!(client.says_until(at(3)), (expected, end));
 
   // A number that this side has never given to a call.
   for number in ["02", "01", "28"] {
@@ -1570,7 +1597,7 @@ fn leaving_in_order() {
 
 #[test]
 fn an_away_that_cuts() {
-  let mut server = open_server();
+  let mut server = tight_server();
   let mut client = open_client();
   server.hears(at(1), &all(&[PING, OPEN_2]));
   server
@@ -1604,7 +1631,7 @@ fn an_away_that_cuts() {
   assert_eq!(server.says_until(at(1)), (vec![], Left::End(Ending::Close)));
 
   // A frame of which one octet has gone goes to its end, and the `AWAY` stands behind it.
-  let mut server = open_server();
+  let mut server = tight_server();
   server.hears(at(1), &all(&[PING, OPEN_2]));
   assert_eq!(server.output(at(1), 1).0, hex(PONG)[..1]);
   let _ = server.offer(at(1), &[0]);
@@ -1718,7 +1745,7 @@ fn an_end_without_away() {
 #[test]
 fn messages() {
   let over_messages =
-    || Tried::<Server>::new(server_options(), PipeKind::Messages, plain()).unwrap();
+    || Tried::<Server>::new(server_options(), PipeKind::Messages, tight_plain()).unwrap();
   let mut client = Tried::<Client>::new(client_options(), PipeKind::Messages, plain()).unwrap();
   let mut server = over_messages();
 
@@ -1834,7 +1861,7 @@ fn with_a_refusal(refuses: Option<usize>, budget: &Budget) -> (usize, Vec<u8>, V
   octets.extend(hex("820401 00"));
   octets.extend((2..=40).flat_map(|n| open(2 * n)));
 
-  let parts = Refusing::new(budget.clone(), refuses);
+  let parts = Refusing::with_tight(budget.clone(), refuses, true);
   let Ok(mut server) = Tried::<Server, Refusing>::new(server_options(), PipeKind::Octets, parts)
   else {
     return (1, vec![], vec![]);
@@ -1870,7 +1897,7 @@ fn with_a_refusal(refuses: Option<usize>, budget: &Budget) -> (usize, Vec<u8>, V
   };
   assert_eq!(end, Ending::Linger);
   events.extend(server.events());
-  (server.conn.life.own.parts().memory.asked, said, events)
+  (server.conn.life.own.parts().asked(), said, events)
 }
 
 #[test]
@@ -1904,8 +1931,6 @@ fn every_asking_refused() {
       "there is no connection"
     } else if said == busy && events == [Event::Closed(Code::BUSY)] {
       "the peer's HELLO has no place"
-    } else if said == busy && events == [Event::Hello, Event::Closed(Code::BUSY)] {
-      "not one refusal has a place"
     } else if without(&said, &farewell).as_ref() == Some(&answers) && events == in_order {
       "a call is refused anyway, or read later"
     } else if without(&said, &away(Code::DONE)).as_ref() == Some(&answers) && events == in_order {
@@ -1915,14 +1940,14 @@ fn every_asking_refused() {
     };
     ends.push(end);
   }
-  // The place for the `HELLO` of this side; the peer's; the first step of the row of refusals; the
-  // long head, and three more steps; and the words.
+  // The place for the `HELLO` of this side, and the first step of the row of refusals; the peer's
+  // `HELLO`; the long head, and three more steps; and the words.
   assert_eq!(
     ends,
     [
       "there is no connection",
+      "there is no connection",
       "the peer's HELLO has no place",
-      "not one refusal has a place",
       "a call is refused anyway, or read later",
       "a call is refused anyway, or read later",
       "a call is refused anyway, or read later",
@@ -1948,7 +1973,7 @@ fn no_memory_for_the_words_of_the_peer() {
       .unwrap();
       let _ = client.says(at(0));
       client.hears(at(0), &hex(SERVER_FIRST));
-      client.conn.life.own.parts().memory.asked
+      client.conn.life.own.parts().asked()
     };
     let mut client = Tried::<Client, Refusing>::new(
       client_options(),

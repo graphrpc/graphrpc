@@ -1,5 +1,7 @@
 //! `OPEN` head record body, methods, blob placement, chain steps, holes, and tag paths.
 
+use core::fmt;
+
 use crate::frame::Number;
 
 use super::{
@@ -208,7 +210,7 @@ pub enum What<'a> {
 }
 
 /// Decoded or outgoing `OPEN` frame head.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Head<'a> {
   /// Subject of the `OPEN`: method, blob placement, or chain steps.
   pub what: What<'a>,
@@ -226,6 +228,22 @@ pub struct Head<'a> {
   pub number: Option<Number>,
   /// Optional trace context octets (tag `64`; valid when `25` octets).
   pub trace: Option<&'a [u8]>,
+}
+
+/// Prints whether the head says for whom the call is, and never who that is.
+impl fmt::Debug for Head<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Head")
+      .field("what", &self.what)
+      .field("left", &self.left)
+      .field("lenient", &self.lenient)
+      .field("bare", &self.bare)
+      .field("one_way", &self.one_way)
+      .field("for_whom", &self.for_whom.map(|_| ".."))
+      .field("number", &self.number)
+      .field("trace", &self.trace)
+      .finish()
+  }
 }
 
 impl Head<'static> {

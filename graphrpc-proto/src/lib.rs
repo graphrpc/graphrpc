@@ -30,7 +30,11 @@ pub mod frame;
 pub mod record;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod call;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod connection;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod line;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod memory;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -40,7 +44,11 @@ mod parts;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod role;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod table;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod time;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod turns;
 
 #[cfg(all(
   feature = "simulation",
@@ -56,19 +64,28 @@ pub use connection::{
 };
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-pub use memory::{Budget, Memory, NoMemory};
+pub use line::{Failed, Taken};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use memory::{Budget, Growing, Memory, NoMemory};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use options::{ClientOptions, Limits, ServerOptions};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-pub use parts::{Parts, Plain};
+pub use parts::{Octets, Parts, Plain};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use role::{Client, Form, Role, Server};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use table::{Back, Call, Refused, When};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use time::Instant;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use turns::{Fair, Sender, Turns};
 
 #[cfg(test)]
 mod tests;

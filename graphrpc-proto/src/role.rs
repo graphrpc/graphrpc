@@ -72,5 +72,9 @@ pub(crate) mod sealed {
   pub trait OfForm {
     /// A frame has begun, and its last octet has not gone.
     fn is_writing(&self) -> bool;
+
+    /// Nothing is read any more; `is_over`: and nothing is written. What will never be whole is
+    /// dropped. Says how many octets had been asked for it.
+    fn let_go(&mut self, is_over: bool) -> usize;
   }
 }

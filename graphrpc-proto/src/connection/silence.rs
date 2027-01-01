@@ -72,10 +72,11 @@ impl<I: Instant> Silence<I> {
     self.lying = None;
   }
 
-  /// `waits`: something could go now, if the carrier took it.
-  pub(super) fn waits(&mut self, now: I, waits: bool) {
+  /// `waits`: something could go now, if the carrier took it. That it lies there begins at `now`, or
+  /// when somebody knows what time it is.
+  pub(super) fn waits(&mut self, now: Option<I>, waits: bool) {
     if waits {
-      self.lying.get_or_insert(now);
+      self.lying = self.lying.or(now);
     } else {
       self.lying = None;
     }

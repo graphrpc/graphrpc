@@ -14,6 +14,10 @@ macro_rules! marks {
   };
 }
 
+/// Number of connection-life marks before the call marks.
+#[cfg(test)]
+pub(super) const LIFE_MARKS: usize = 25;
+
 marks! {
   HeadCut: "the head of a frame came in pieces",
   BodyCut: "a small body came in pieces",
@@ -26,7 +30,6 @@ marks! {
   RefusalsGrew: "the row of refusals grew beyond its first step",
   RefusalsMost: "an OPEN had to wait behind 1,024 refusals",
   RefusalsFull: "an OPEN had to wait, since the row of refusals was refused more memory",
-  RefusalsNone: "the row of refusals was refused its first memory",
   HelloRefused: "there was no memory for the peer's HELLO",
   OpenRefused: "there was no memory for the body of an OPEN",
   AwayRefused: "there was no memory for the words of the peer's AWAY",
@@ -41,6 +44,31 @@ marks! {
   Stuck: "the carrier took nothing for too long",
   Flood: "the peer sent too many frames without a use",
   LeftUnfinished: "the time to leave was over before all was written",
+  // Calls and items.
+  CallTaken: "a server took a call into its table",
+  CallRefusedFull: "an OPEN was refused because all call places were taken",
+  CallRefusedTight: "an OPEN was refused because memory was tight",
+  CallRefusedTime: "an OPEN with left == 0 was refused with TIME",
+  CallRefusedMemory: "an OPEN was refused for lack of memory for its place or head",
+  CallTooLong: "an incoming item exceeded the negotiated limit",
+  CallTimedOut: "a call ended because its deadline expired",
+  CallStopped: "a call ended on an incoming STOP",
+  CallEnough: "a caller was told STOP while still sending",
+  CallFailedWire: "a client received a FAIL frame",
+  CallFailedNoMem: "a client received a FAIL whose body had no memory",
+  CallAwayAbove: "a client call above the peer's AWAY number ended as not begun",
+  CallNeverLeft: "a client call ended before an octet of its OPEN was written",
+  CallHandlerLater: "end returned Later because a handler was still running",
+  CallOverInternal: "over ended a call with INTERNAL because no end had been given",
+  CallFailFallback: "fail fell back to bare code for size or memory",
+  CallBothGaveUp: "a STOP arrived for a call that was already over",
+  CallEmptyItem: "an empty item was sent or received",
+  CallItemNoMem: "memory was refused while receiving an item",
+  CallStopFree: "a STOP that had crossed the end of its call cost nothing",
+  CallLetGo: "a call that was over was let go by stop",
+  CallRequestCut: "an answer ended before its request was whole",
+  TurnPassedOver: "a sender was named that could not go",
+  TurnsHeld: "nobody was named though one could go",
 }
 
 #[cfg(any(feature = "simulation", test))]

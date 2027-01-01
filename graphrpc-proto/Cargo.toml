@@ -18,14 +18,18 @@ readme = "../README.md"
 # (`std = ["x?/std"]`, `alloc = ["x?/alloc"]`).
 [features]
 default = ["std"]
-std = []
-alloc = []
+std = ["packvec/std"]
+alloc = ["packvec/alloc"]
 
 # Lets a simulator look into the machine. What stands behind it is public and may change in any
 # version; without it nothing of it is compiled.
 simulation = []
 
 [dependencies]
+packvec = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+graphrpc-sim = { path = "../graphrpc-sim" }
 
 [lints]
 workspace = true

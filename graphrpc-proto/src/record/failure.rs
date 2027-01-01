@@ -136,6 +136,21 @@ impl<'a> Failure<'a> {
     })
   }
 
+  /// Reads `code` and `not_begun` of a body of which only the front may be there. Tags ascend, so
+  /// nothing stands before these two.
+  ///
+  /// `None` when the front does not begin with a `code`, or `code == 0`.
+  #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+  pub(crate) fn read_front(front: &[u8]) -> Option<(Code, bool)> {
+    let mut reader = Records::new(front, FAILURE_WORDS);
+    let Ok(Some((1, Value::Number(code), _, _))) = reader.next_word() else {
+      return None;
+    };
+    let not_begun = matches!(reader.next_word(), Ok(Some((2, Value::Yes, _, _))));
+    let code = Code::from_raw(code as u32);
+    (code.raw() != 0).then_some((code, not_begun))
+  }
+
   /// Returns `text` as `&str` when present, at most `1,024` octets, and valid UTF-8.
   pub fn text(&self) -> Option<&'a str> {
     checked_text(self.text)

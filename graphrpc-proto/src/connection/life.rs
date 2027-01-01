@@ -4,14 +4,15 @@
 use core::time::Duration;
 
 use crate::{
-  Ending, Event, Instant, Left, Limits, NoMemory, Parts,
+  Ending, Event, Instant, Left, Limits, NoMemory, Octets, Parts, Turns,
   frame::{
-    self, Form, Header, Kind, MAX_BODY, Number, NumberOrder, Numbers, Ping, Pong, RawNumber, Room,
-    Side, Stop, TopicBody,
+    self, Form, Header, Kind, MAX_BODY, Number, NumberOrder, Numbers, Ping, Pong, RawNumber, Side,
+    TopicBody,
   },
   memory::{Buffer, Own},
   options::Said,
-  record::{AwayWords, Code, Head, Hello, List, RecordError, Root, What},
+  record::{AwayWords, Code, Hello, List, RecordError, Takes},
+  table::{CallTable, NEED_OF_ANY},
 };
 
 #[cfg(any(feature = "simulation", test))]
@@ -19,20 +20,20 @@ use super::owed::{MOST_PONGS, MOST_REFUSALS, MOST_USELESS};
 use super::{
   few::Few,
   marks::{Mark, Marks},
-  owed::{Patience, Place, Pongs, Refusal, Refusals, Why},
+  owed::{Patience, Pongs, Refusals, Why},
   reader::{Body, Come, Keep},
   silence::Silence,
   writer::Frame,
 };
 
 /// The word `one_way` in the head of a call.
-const ONE_WAY: u32 = 5;
+pub(super) const ONE_WAY: u32 = 5;
 
 /// The word `step` in the head of a call.
-const STEP: u32 = 11;
+pub(super) const STEP: u32 = 11;
 
 /// A piece of an item or of an event, or a `ROOM`, has no use when it is smaller than this.
-const LEAST: u32 = 1_024;
+pub(super) const LEAST: u32 = 1_024;
 
 /// How far a connection has come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,20 +67,28 @@ struct Farewell {
 }
 
 /// The latest `AWAY` of the peer.
-struct Theirs {
+pub(super) struct Theirs {
   number: Number,
   code: Code,
   /// Its body, or nothing: it had no words, or there was no memory for them.
   body: Buffer,
 }
 
+impl Theirs {
+  /// The highest call that the peer has taken.
+  pub(super) const fn number(&self) -> Number {
+    self.number
+  }
+}
+
 /// What the program has not been told yet.
-struct Events {
-  hello: bool,
-  away: Option<Code>,
-  closed: Option<Code>,
+pub(super) struct Events {
+  pub(super) hello: bool,
+  pub(super) free: bool,
+  pub(super) away: Option<Code>,
+  pub(super) closed: Option<Code>,
   /// The last event has been made, and no other one is.
-  is_closed: bool,
+  pub(super) is_closed: bool,
 }
 
 /// What can go next.
@@ -90,67 +99,114 @@ pub(super) enum Next {
   Pong,
   Ping,
   Refusal,
+  CallSmall(usize),
+  Item,
 }
 
 /// What becomes of a frame of which the head is there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Judgement {
   Read,
+  /// Octets stream straight into the call's growing item.
+  Item,
   /// Its body is thrown away.
   Pass,
   /// It may not begin before something has been written.
   NotYet,
 }
 
-/// How much of an `OPEN` with a right number is there.
-enum Opening<'a> {
-  /// Its head.
-  Head,
-  /// Its head, and no memory to gather the rest.
-  Alone,
-  /// All of it.
-  Whole(&'a [u8]),
+/// Owned octets slice held by `Life` while the writer finishes writing a frame that has begun.
+pub(super) struct WritingOctets<P: Parts> {
+  pub(super) octets: Octets<P>,
+  pub(super) start: usize,
+  pub(super) end: usize,
+}
+
+impl<P: Parts> WritingOctets<P> {
+  pub(super) fn as_slice(&self) -> &[u8] {
+    self
+      .octets
+      .as_ref()
+      .get(self.start..self.end)
+      .unwrap_or_default()
+  }
 }
 
 /// What a connection is beside its carrier.
 pub(super) struct Life<P: Parts> {
-  side: Side,
-  limits: Limits,
+  pub(super) side: Side,
+  pub(super) limits: Limits,
   /// What a server says of itself. A client has written it into its `HELLO`.
   flavors: &'static [&'static [u8]],
   schema: Option<&'static [u8]>,
-  busy_after: Option<u32>,
+  pub(super) busy_after: Option<u32>,
 
-  stage: Stage,
+  pub(super) stage: Stage,
   /// Nobody waits for what still has to go: the peer is dead, or the carrier takes nothing.
   is_cut: bool,
 
   began: P::Instant,
-  now: P::Instant,
+  pub(super) now: P::Instant,
+  /// The call that is running has said what time it is.
+  is_told: bool,
   silence: Silence<P::Instant>,
   /// When the peer's credentials end.
   expires: Option<P::Instant>,
-  /// Until when this side may go on leaving.
+  /// Until when the calls that run may go on behind an `AWAY` of this side.
   leave_by: Option<P::Instant>,
-  patience: Patience,
+  /// That time is over and the calls have ended. What waits to be written still goes, until the last
+  /// time.
+  pub(super) is_past_leaving: bool,
+  /// Lower bound of open call deadlines.
+  pub(super) call_due: Option<P::Instant>,
+  pub(super) patience: Patience,
+  /// So many `STOP`s for a call that is over cost nothing: one for each `OPEN` that this side has read
+  /// or sent, since both sides may give up a call at the same time.
+  pub(super) free_stops: u64,
 
   mine: Mine,
   farewell: Option<Farewell>,
   /// The code of the latest `AWAY` of this side.
   my_code: Option<Code>,
+  /// Frozen number of this side's first `AWAY`.
+  away_number: Option<Number>,
 
   /// The peer's `HELLO` has come.
   is_greeted: bool,
   /// The peer's `HELLO`, as long as the program may ask for it.
   hello: Option<Buffer>,
-  theirs: Option<Theirs>,
+  /// Limits advertised by the peer (wire minimums before its `HELLO`).
+  pub(super) peer_takes: Takes,
+  pub(super) theirs: Option<Theirs>,
 
-  /// The numbers of the calls that the client has opened.
-  calls: Numbers,
+  /// Connection-wide send room (from peer's `HELLO` + incoming `ROOM(0)`).
+  pub(super) send_conn_room: u32,
+  /// Connection-wide receive room (from our `HELLO`).
+  pub(super) recv_conn_room: u32,
+
+  /// Wire-highest client call number (at server: opened by peer; at client: whose `OPEN` began).
+  pub(super) calls: Numbers,
+  /// Client's local counter of assigned call numbers (may lead `calls` before `OPEN` begins).
+  pub(super) assigned: Numbers,
+  /// Server: highest client call number ever taken into the table.
+  pub(super) highest_taken: Number,
+  /// Client: the highest call of which something has come that says that the server had taken it.
+  pub(super) answered: Number,
+  /// Client: `open` returned `Full`, so `Event::Free` is owed once a call can open again.
+  pub(super) wants_free: bool,
+
+  pub(super) table: CallTable<P>,
+  pub(super) writing_octets: Option<WritingOctets<P>>,
+  /// `Turns` was asked while a call could go, and named none. It is asked again when `output` is
+  /// called, and until something changes nothing waits for the carrier.
+  pub(super) is_held: bool,
+
   pongs: Pongs,
-  refusals: Refusals,
+  pub(super) refusals: Refusals,
+  /// Of a refusal and a small frame of a call the refusal went last, so the call comes next.
+  refusal_went: bool,
 
-  events: Events,
+  pub(super) events: Events,
   pub(super) marks: Marks,
 
   /// Behind everything that lies in memory: it gives all of it back when it is dropped.
@@ -170,10 +226,16 @@ impl<P: Parts> Life<P> {
           options.busy_after,
         ),
       };
+    let peer = match side {
+      Side::Client => Side::Server,
+      Side::Server => Side::Client,
+    };
+    let limits = limits.raised(side);
+    let peer_takes = Hello::default().takes(peer);
 
     let mut life = Self {
       side,
-      limits: limits.raised(side),
+      limits,
       flavors,
       schema,
       busy_after,
@@ -181,21 +243,38 @@ impl<P: Parts> Life<P> {
       is_cut: false,
       began: now,
       now,
+      is_told: false,
       silence: Silence::new(now),
       expires: None,
       leave_by: None,
+      is_past_leaving: false,
+      call_due: None,
       patience: Patience::new(),
+      free_stops: 0,
       mine: Mine::Gone,
       farewell: None,
       my_code: None,
+      away_number: None,
       is_greeted: false,
       hello: None,
+      peer_takes,
       theirs: None,
+      send_conn_room: peer_takes.room_of_all,
+      recv_conn_room: limits.room_of_all,
       calls: Numbers::new(Side::Client),
+      assigned: Numbers::new(Side::Client),
+      highest_taken: Number::CONNECTION,
+      answered: Number::CONNECTION,
+      wants_free: false,
+      table: CallTable::new(),
+      writing_octets: None,
+      is_held: false,
       pongs: Pongs::new(),
       refusals: Refusals::new(),
+      refusal_went: false,
       events: Events {
         hello: false,
+        free: false,
         away: None,
         closed: None,
         is_closed: false,
@@ -230,6 +309,7 @@ impl<P: Parts> Life<P> {
         if let Some(place) = life.place_for(&hello)? {
           life.mine = Mine::Place(place);
         }
+        life.refusals.begin(&mut life.own)?;
       }
     }
 
@@ -282,6 +362,7 @@ impl<P: Parts> Life<P> {
   /// Credentials end here and not in `run`: whoever comes late with that must not let the peer go on
   /// behind the end.
   pub(super) fn tick(&mut self, now: P::Instant) {
+    self.is_told = true;
     self.now = self.now.max(now);
     if self.is_due(self.expires_at()) {
       self.marks.set(Mark::Expired);
@@ -300,8 +381,28 @@ impl<P: Parts> Life<P> {
   }
 
   /// Both `HELLO`s are there, and what comes is read.
-  const fn is_open(&self) -> bool {
+  pub(super) const fn is_open(&self) -> bool {
     matches!(self.stage, Stage::Open | Stage::Leaving)
+  }
+
+  pub(super) const fn has_running_handlers(&self) -> bool {
+    self.table.running_handlers() > 0
+  }
+
+  /// Whether so much memory is out that no new call is taken. What the tables of this connection and
+  /// its turns hold does not count: it stays when the calls have gone, so they would never be taken
+  /// again.
+  pub(super) fn is_tight(&mut self) -> bool {
+    let tables = self.table.kept().saturating_add(self.refusals.asked());
+    let kept = tables.saturating_add(self.own.turns().kept());
+    self.own.is_tight(kept)
+  }
+
+  pub(super) fn writing_octets(&self) -> &[u8] {
+    self
+      .writing_octets
+      .as_ref()
+      .map_or(&[], WritingOctets::as_slice)
   }
 
   /// The connection ends with this code, if it has not ended already.
@@ -316,7 +417,12 @@ impl<P: Parts> Life<P> {
   ///
   /// `SILENT` has one end, whoever says it: the peer is given up.
   fn ends_with(&mut self, code: Code, words: &AwayWords<'_>) {
+    let had_open = self.table.open_count() > 0;
     self.my_code = Some(code);
+    self.away_number.get_or_insert(self.highest_taken);
+    self.wants_free = false;
+    self.events.free = false;
+    self.end_all_calls_on_close();
     self.stop();
     if !self.is_over() {
       let farewell = self.farewell(code, words);
@@ -326,14 +432,14 @@ impl<P: Parts> Life<P> {
       }
     }
     if code == Code::SILENT {
-      self.give_up();
+      self.give_up(had_open);
     }
   }
 
   /// What still has to go is tried once, and nobody waits for it.
-  fn give_up(&mut self) {
+  fn give_up(&mut self, had_open: bool) {
     self.is_cut = true;
-    self.close();
+    self.close(had_open);
   }
 
   /// Nothing is read any more, and a `HELLO` that has not begun never goes. An `AWAY` in its place is
@@ -358,13 +464,26 @@ impl<P: Parts> Life<P> {
   }
 
   pub(super) fn breaks(&mut self, code: Code) {
-    self.ends(code, &AwayWords::default());
+    let after = self.after_of(code);
+    self.ends(
+      code,
+      &AwayWords {
+        after,
+        ..AwayWords::default()
+      },
+    );
+  }
+
+  /// When somebody may come again to whom this machine says this code: there is a time for `BUSY`.
+  pub(super) fn after_of(&self, code: Code) -> Option<u32> {
+    self.busy_after.filter(|_| code == Code::BUSY)
   }
 
   /// Without memory for the words, or room for them in one body, the two numbers go alone.
   fn farewell(&mut self, code: Code, words: &AwayWords<'_>) -> Farewell {
+    let number = self.my_away_number();
     let len = words.encoded_len();
-    let numbers = frame::Away::new(self.highest_taken(), code.raw()).encoded_len();
+    let numbers = frame::Away::new(number, code.raw()).encoded_len();
     let fits = numbers
       .checked_add(len)
       .is_some_and(|len| len <= MAX_BODY as usize);
@@ -382,36 +501,46 @@ impl<P: Parts> Life<P> {
     Farewell { code, words: place }
   }
 
-  /// The highest call of the peer that this side has ever taken, open now or not. It is what each
-  /// `AWAY` of this side says: the peer sends every call above it again. A call that was refused was
-  /// not taken, and this machine refuses them all.
-  const fn highest_taken(&self) -> Number {
-    Number::CONNECTION
+  /// The number every `AWAY` of this side carries: frozen at the first `AWAY`.
+  const fn my_away_number(&self) -> Number {
+    match self.away_number {
+      Some(number) => number,
+      None => self.highest_taken,
+    }
   }
 
   /// Nothing is read or written any more. What was not said is never said.
   pub(super) fn over(&mut self) {
+    let had_open = self.table.open_count() > 0;
     self.stage = Stage::Over;
+    self.wants_free = false;
+    self.events.free = false;
     self.take_back_hello();
     if let Some(farewell) = self.farewell.take() {
       self.own.release(farewell.words);
     }
-    self.close();
+    self.end_all_calls_on_close();
+    self.writing_octets = None;
+    self.close(had_open);
   }
 
-  fn close(&mut self) {
+  fn close(&mut self, had_open: bool) {
     if self.events.is_closed {
       return;
     }
 
     let theirs = self.theirs.as_ref().map(|theirs| theirs.code);
     let is_error = |code: &Code| *code != Code::DONE;
+    let orderly = if had_open {
+      None
+    } else {
+      self.my_code.or(theirs)
+    };
     let code = self
       .my_code
       .filter(is_error)
       .or(theirs.filter(is_error))
-      .or(self.my_code)
-      .or(theirs)
+      .or(orderly)
       .unwrap_or(Code::CUT);
     self.events.is_closed = true;
     self.events.closed = Some(code);
@@ -423,10 +552,11 @@ impl<P: Parts> Life<P> {
   /// begun with the first octet that goes out in it, the four in front of the first frame among them.
   /// From there on it keeps its code, since the peer may still read it.
   fn cut(&mut self) {
+    let had_open = self.table.open_count() > 0;
     if self.is_reading() || self.farewell.is_some() {
       self.ends_with(Code::SILENT, &AwayWords::default());
     } else {
-      self.give_up();
+      self.give_up(had_open);
     }
   }
 
@@ -480,11 +610,17 @@ impl<P: Parts> Life<P> {
       return self.ends(code, words);
     }
 
+    // Behind `leave_by` the last time hangs on it, and no later moment moves it.
+    let until = until.max(self.now);
     self.leave_by = Some(self.leave_by.map_or(until, |by| by.min(until)));
     if self.stage == Stage::Open {
       self.stage = Stage::Leaving;
       self.my_code = Some(code);
+      self.away_number.get_or_insert(self.highest_taken);
+      self.wants_free = false;
+      self.events.free = false;
       self.farewell = Some(self.farewell(code, words));
+      self.end_subscriptions_on_away();
     }
   }
 
@@ -504,6 +640,13 @@ impl<P: Parts> Life<P> {
   pub(super) fn poll(&mut self) -> Option<Event> {
     if core::mem::take(&mut self.events.hello) {
       return Some(Event::Hello);
+    }
+    if let Some((idx, event)) = self.table.poll_event() {
+      self.try_free_place(idx);
+      return Some(event);
+    }
+    if core::mem::take(&mut self.events.free) {
+      return Some(Event::Free);
     }
     if let Some(code) = self.events.away.take() {
       return Some(Event::Away(code));
@@ -592,21 +735,19 @@ impl<P: Parts> Life<P> {
       Kind::Open => self.judge_open(number),
 
       Kind::Room if number.is_connection() => Ok(Judgement::Read),
-      Kind::Room | Kind::Stop => {
-        self.must_be_over(number)?;
-        Ok(Judgement::Read)
-      }
 
       Kind::Fail | Kind::EventPiece | Kind::Event | Kind::Topic if !is_from_server => {
         Err(Code::PROTOCOL)
       }
-      Kind::ItemPiece | Kind::Item | Kind::ItemLast | Kind::End | Kind::Fail => {
-        self.must_be_over(number)?;
-        if kind == Kind::ItemPiece && length < LEAST {
-          self.useless()?;
-        }
-        Ok(Judgement::Pass)
-      }
+
+      Kind::ItemPiece
+      | Kind::Item
+      | Kind::ItemLast
+      | Kind::End
+      | Kind::Fail
+      | Kind::Stop
+      | Kind::Room => self.judge_call_frame(header),
+
       // No call of this side hears the topic: a `STOP` may have been on its way.
       Kind::EventPiece | Kind::Event => {
         if kind == Kind::EventPiece && length < LEAST {
@@ -618,83 +759,16 @@ impl<P: Parts> Life<P> {
     }
   }
 
-  fn judge_open(&mut self, call: Number) -> Result<Judgement, Code> {
-    if self.calls.check(call) != Ok(NumberOrder::AboveHighest) {
-      return Err(Code::PROTOCOL);
-    }
-
-    let judgement = self.becomes(call, Opening::Head)?;
-    if judgement != Judgement::NotYet {
-      // What follows for this call is dropped from here on, whatever becomes of it.
-      self.calls.accept(call).map_err(|_| Code::PROTOCOL)?;
-      if self.stage == Stage::Greeting {
-        self.marks.set(Mark::EarlyOpen);
-      }
-    }
-    Ok(judgement)
-  }
-
-  /// Decides what becomes of an `OPEN`, however much of it is there. Every path of one comes through
-  /// here, and no other place answers one.
-  ///
-  /// This machine has no place for a call. So every one is refused, but what cannot be read or may not
-  /// be said ends the connection.
-  fn becomes(&mut self, call: Number, opening: Opening<'_>) -> Result<Judgement, Code> {
-    // Behind the `AWAY` of this side nothing is decided any more. An `OPEN` is dropped without a word,
-    // also one that began before: the number in that has told the caller. What was decided before
-    // still goes: such a refusal says only what is true, that the call has not begun.
-    if self.stage == Stage::Leaving {
-      self.marks.set(Mark::OpenDropped);
-      return Ok(Judgement::Pass);
-    }
-
-    let why = match opening {
-      // A place for its refusal has to be there before it is read.
-      Opening::Head => {
-        return match self.refusals.place(&mut self.own, &mut self.marks) {
-          Place::Free => Ok(Judgement::Read),
-          Place::Full => Ok(Judgement::NotYet),
-          Place::Never => Err(Code::BUSY),
-        };
-      }
-      Opening::Alone => {
-        self.marks.set(Mark::OpenRefused);
-        Why::Busy(self.busy_after)
-      }
-      Opening::Whole(body) => self.why(body)?,
-    };
-    self.refusals.push(Refusal { call, why });
-    Ok(Judgement::Pass)
-  }
-
-  /// Why a call with this head is refused.
-  ///
-  /// # Errors
-  ///
-  /// It cannot be read, or may not be said.
-  fn why(&self, head: &[u8]) -> Result<Why, Code> {
-    let why = match Head::read(head) {
-      Ok(head) if head.bare || head.number.is_some() => return Err(Code::PROTOCOL),
-      Ok(head) => match head.what {
-        What::Blob(_) => return Err(Code::PROTOCOL),
-        What::Method(method) if method.root() == Root::Push => return Err(Code::PROTOCOL),
-        What::Chain(_) => Why::UnknownWord(STEP),
-        What::Method(_) if head.one_way => Why::UnknownWord(ONE_WAY),
-        What::Method(_) => Why::Busy(self.busy_after),
-      },
-      Err(RecordError::UnknownWord { step: Some(_), .. }) => Why::UnknownWord(STEP),
-      Err(RecordError::UnknownWord { word, .. }) => Why::UnknownWord(word),
-      Err(RecordError::Protocol | RecordError::Version(_)) => return Err(Code::PROTOCOL),
-    };
-    Ok(why)
-  }
-
-  /// A frame for a call whose number has been there is dropped, since no call is open. One for a call
-  /// that never was breaks a rule.
+  /// A frame for a call that is over is dropped. One for a call that never was breaks a rule, and so
+  /// does one for a call that is open, since no call hears a topic in this part.
   fn must_be_over(&self, call: Number) -> Result<(), Code> {
+    let place = self.table.find_number(call);
+    let is_open = place
+      .and_then(|idx| self.table.slot(idx))
+      .is_some_and(|slot| !slot.state.is_over());
     match self.calls.check(call) {
-      Ok(NumberOrder::NotAboveHighest) => Ok(()),
-      Ok(NumberOrder::AboveHighest) | Err(_) => Err(Code::PROTOCOL),
+      Ok(NumberOrder::NotAboveHighest) if !is_open => Ok(()),
+      _ => Err(Code::PROTOCOL),
     }
   }
 
@@ -706,7 +780,18 @@ impl<P: Parts> Life<P> {
   pub(super) fn cannot_gather(&mut self, header: &Header) -> Result<Keep, Code> {
     match header.kind() {
       Kind::Open => {
-        self.becomes(number_of(header), Opening::Alone)?;
+        if self.stage == Stage::Leaving {
+          self.marks.set(Mark::OpenDropped);
+        } else {
+          self.marks.set(Mark::OpenRefused);
+          self.push_refusal(number_of(header), Why::Busy(self.busy_after));
+        }
+        Ok(Keep::Nothing)
+      }
+      // Why the call ended stands in front of everything else.
+      Kind::Fail => Ok(Keep::Front),
+      Kind::End => {
+        self.end_without_memory(number_of(header));
         Ok(Keep::Nothing)
       }
       Kind::Away => {
@@ -733,12 +818,15 @@ impl<P: Parts> Life<P> {
     } = frame;
     match header.kind() {
       _ if matches!(body, Body::Gone) => Ok(()),
+      _ if matches!(body, Body::Item) => self.item_has_come(&header),
       Kind::Hello => self.hello_has_come(body),
       Kind::Away => self.away_has_come(body),
       kind => {
-        let read = self.read(kind, number_of(&header), ends_silence, body.as_slice());
-        body.release(&mut self.own);
-        read
+        // What becomes of a frame does not hang on whether it came whole. So what it took to put it
+        // together is not out any more when it is read.
+        let mut body = body;
+        body.uncount(&mut self.own);
+        self.read(kind, number_of(&header), ends_silence, &body)
       }
     }
   }
@@ -752,16 +840,20 @@ impl<P: Parts> Life<P> {
           ..AwayWords::default()
         },
       ),
-      Ok(_) => {
-        let Ok(hello) = body.keep(&mut self.own) else {
+      Ok(hello) => {
+        let takes = hello.takes(self.peer());
+        let Ok(kept) = body.keep(&mut self.own) else {
           self.marks.set(Mark::HelloRefused);
           return Err(Code::BUSY);
         };
-        self.hello = Some(hello);
+        self.hello = Some(kept);
+        self.peer_takes = takes;
+        self.send_conn_room = takes.room_of_all;
         self.is_greeted = true;
         self.events.hello = true;
         if self.side == Side::Client {
           self.stage = Stage::Open;
+          self.check_free();
         }
         return Ok(());
       }
@@ -800,10 +892,11 @@ impl<P: Parts> Life<P> {
     };
 
     // The first one says which calls were never taken, and no later one can say it anew: a call that
-    // was taken would be sent a second time.
+    // was taken would be sent a second time. So would one of which something has come already.
+    let is_first = self.theirs.is_none();
     let is_right = match &self.theirs {
       Some(first) => number == first.number,
-      None => self.is_mine(number),
+      None => self.is_mine(number) && number >= self.answered,
     };
     if !is_right {
       body.release(&mut self.own);
@@ -828,14 +921,20 @@ impl<P: Parts> Life<P> {
       self.own.release(before.body);
     }
 
+    self.wants_free = false;
+    self.events.free = false;
     self.events.away = Some(code);
+
+    if is_first {
+      self.on_their_first_away(number);
+    }
     if self.stage == Stage::Greeting || code != Code::DONE {
       self.over();
     }
     Ok(())
   }
 
-  /// A number that this side has given to a call, or 0.
+  /// A number that this side has given to a call on the wire, or 0.
   fn is_mine(&self, number: Number) -> bool {
     let highest = match self.side {
       Side::Client => self.calls.highest_or_zero(),
@@ -849,11 +948,16 @@ impl<P: Parts> Life<P> {
     kind: Kind,
     number: Number,
     ends_silence: bool,
-    body: &[u8],
+    body: &Body<'_>,
   ) -> Result<(), Code> {
     const BROKEN: Code = Code::PROTOCOL;
+    if kind == Kind::Fail {
+      return self.fail_has_come(number, body);
+    }
+    let body = body.as_slice();
     match kind {
-      Kind::Open => self.becomes(number, Opening::Whole(body)).map(|_| ()),
+      Kind::Open => self.open_has_come(number, body),
+      Kind::End => self.end_has_come(number, body),
       Kind::Ping => {
         let ping = Ping::read(body).map_err(|_| BROKEN)?;
         if !ends_silence {
@@ -870,17 +974,8 @@ impl<P: Parts> Life<P> {
           self.useless()
         }
       }
-      Kind::Stop => {
-        Stop::read(body).map_err(|_| BROKEN)?;
-        self.useless()
-      }
-      Kind::Room => {
-        let room = Room::read(body).map_err(|_| BROKEN)?;
-        if room.octets().get() < LEAST {
-          self.useless()?;
-        }
-        Ok(())
-      }
+      Kind::Stop => self.stop_has_come(number, body),
+      Kind::Room => self.room_has_come(number, body),
       Kind::Topic => match TopicBody::read(body, Form::Pipe) {
         Ok(TopicBody::Attach(call) | TopicBody::Detach(call)) => self.must_be_over(call),
         Ok(TopicBody::Lost(lost)) => self.must_be_over(lost.call()),
@@ -891,7 +986,7 @@ impl<P: Parts> Life<P> {
   }
 
   /// A frame without a use has come.
-  fn useless(&mut self) -> Result<(), Code> {
+  pub(super) fn useless(&mut self) -> Result<(), Code> {
     let seconds = self
       .now
       .checked_duration_since(self.began)
@@ -905,8 +1000,8 @@ impl<P: Parts> Life<P> {
 
   // ---- what goes
 
-  /// What goes next, if anything can go. Nothing overtakes: it is this one or none.
-  pub(super) fn next(&self) -> Option<Next> {
+  /// What priority-1 or priority-2 frame goes next, if any. Nothing overtakes.
+  pub(super) fn next_small(&self) -> Option<Next> {
     if self.is_over() {
       return None;
     }
@@ -925,7 +1020,29 @@ impl<P: Parts> Life<P> {
     if self.silence.ping().is_some() {
       return Some(Next::Ping);
     }
-    self.refusals.first().map(|_| Next::Refusal)
+
+    // One and one, as long as there are both. So neither waits for ever behind the other, however many
+    // calls the peer opens that are refused.
+    let refusal = self.refusals.first().map(|_| Next::Refusal);
+    let call = self.table.first_small().map(Next::CallSmall);
+    if self.refusal_went {
+      call.or(refusal)
+    } else {
+      refusal.or(call)
+    }
+  }
+
+  /// Whether anything (small frame or sendable item) can currently be written.
+  pub(super) fn has_output(&self) -> bool {
+    self.next_small().is_some() || (self.is_open() && !self.is_held && self.has_item())
+  }
+
+  /// Whether a call can write a frame of an item, by its own room and by that of the connection.
+  ///
+  /// The connection's has to be enough for any item. With less, those with a short one could go and
+  /// the others could not, and the turns would go over all the others for each frame.
+  pub(super) const fn has_item(&self) -> bool {
+    self.send_conn_room >= NEED_OF_ANY && self.table.has_ready()
   }
 
   /// The frame that `next` would be. Looking takes nothing.
@@ -940,7 +1057,7 @@ impl<P: Parts> Life<P> {
         let farewell = self.farewell.as_ref()?;
         let mut numbers = [0; frame::Away::PREFIX_MAX_LEN];
         let len =
-          frame::Away::new(self.highest_taken(), farewell.code.raw()).write_prefix(&mut numbers);
+          frame::Away::new(self.my_away_number(), farewell.code.raw()).write_prefix(&mut numbers);
         small.push(numbers.get(..len)?);
         Frame::new(Kind::Away, small, farewell.words.len())
       }
@@ -959,33 +1076,44 @@ impl<P: Parts> Life<P> {
         small.push(body.get(..len)?);
         Frame::numbered(Kind::Fail, refusal.call.raw(), small, 0)
       }
+      Next::CallSmall(idx) => self.call_small_frame(idx),
+      Next::Item => None,
     }
   }
 
-  /// The first octet of `next` goes: from here on it is not waiting any more. Gives what the frame has
-  /// behind its small body.
-  pub(super) fn begins(&mut self, next: Next) -> Buffer {
+  /// The first octet of `next` goes: from here on it is not waiting any more. Gives `(buffer,
+  /// extra_len)` standing behind its small body.
+  pub(super) fn begins(&mut self, next: Next) -> (Buffer, usize) {
     match next {
       Next::Hello => {
         if let Mine::Due(hello) = core::mem::replace(&mut self.mine, Mine::Gone) {
-          return hello;
+          return (hello, 0);
         }
       }
       Next::Away => {
         if let Some(farewell) = self.farewell.take() {
-          return farewell.words;
+          return (farewell.words, 0);
         }
       }
       Next::Pong => self.pongs.take_first(),
       Next::Ping => self.silence.ping_begins(),
-      Next::Refusal => self.refusals.take_first(),
+      Next::Refusal => {
+        self.refusal_went = true;
+        self.refusals.take_first();
+      }
+      Next::CallSmall(idx) => {
+        self.refusal_went = false;
+        return self.begins_call_small(idx);
+      }
+      Next::Item => {}
     }
-    Buffer::new()
+    (Buffer::new(), 0)
   }
 
   /// The last octet of `next` has gone.
   pub(super) fn has_gone(&mut self, next: Next, rest: Buffer) {
     self.own.release(rest);
+    self.writing_octets = None;
     if next == Next::Ping && self.silence.ping_has_gone(self.now) {
       self.marks.set(Mark::HeardBeforeAsked);
     }
@@ -996,17 +1124,32 @@ impl<P: Parts> Life<P> {
     self.silence.says(self.now);
   }
 
-  /// Looks where the connection stands. `is_writing`: a frame has begun, and its last octet has not
-  /// gone.
+  /// Looks where the connection stands, behind every call. `is_writing`: a frame has begun, and its
+  /// last octet has not gone.
   pub(super) fn settle(&mut self, is_writing: bool) {
-    let waits = !self.is_over() && (is_writing || self.next().is_some());
-    if !waits && self.stage == Stage::Leaving {
+    self.leaves_if_done(is_writing);
+    let waits = self.waits(is_writing);
+    if !waits && self.stage == Stage::Ending {
+      self.close(false);
+    }
+
+    // Behind a call without a time `now` may lie far back, and nobody has asked the carrier since.
+    let now = core::mem::take(&mut self.is_told).then_some(self.now);
+    self.silence.waits(now, waits);
+  }
+
+  /// A side that leaves has come to its end when no call is open and nothing waits to be written. It
+  /// reads nothing more then, wherever the carrier has cut what lies behind.
+  pub(super) fn leaves_if_done(&mut self, is_writing: bool) {
+    let has_open = self.table.open_count() > 0;
+    if self.stage == Stage::Leaving && !has_open && !self.waits(is_writing) {
       self.stage = Stage::Ending;
     }
-    if !waits && self.stage == Stage::Ending {
-      self.close();
-    }
-    self.silence.waits(self.now, waits);
+  }
+
+  /// Whether something could go now, if the carrier took it.
+  fn waits(&self, is_writing: bool) -> bool {
+    !self.is_over() && (is_writing || self.has_output())
   }
 
   /// What the carrier is told behind a call of `output`.
@@ -1017,7 +1160,7 @@ impl<P: Parts> Life<P> {
     if self.is_over() {
       return Left::End(Ending::Close);
     }
-    if is_writing || self.next().is_some() {
+    if is_writing || self.has_output() {
       return Left::More;
     }
     if self.stage == Stage::Ending {
@@ -1035,6 +1178,7 @@ impl<P: Parts> Life<P> {
   #[cfg(test)]
   pub(super) fn has_opened(&mut self, call: Number) {
     let _ = self.calls.accept(call);
+    let _ = self.assigned.accept(call);
   }
 
   // ---- time
@@ -1046,6 +1190,7 @@ impl<P: Parts> Life<P> {
       self.dead_at(),
       self.stuck_at(),
       self.leave_at(),
+      self.call_at(),
       self.ping_at(),
     ]
     .into_iter()
@@ -1072,8 +1217,18 @@ impl<P: Parts> Life<P> {
       self.cut();
     }
     if self.is_due(self.leave_at()) {
-      self.marks.set(Mark::LeftUnfinished);
-      self.stop();
+      if self.is_past_leaving {
+        self.end_all_calls_on_close();
+        self.stop();
+      } else {
+        // One step for each `run`: whoever is late even for the last time writes once in between.
+        self.marks.set(Mark::LeftUnfinished);
+        self.is_past_leaving = true;
+        self.end_open_calls_on_leave_timeout();
+      }
+    }
+    if self.is_due(self.call_at()) {
+      self.expire_calls();
     }
     if self.is_due(self.ping_at()) {
       self.silence.ask();
@@ -1109,9 +1264,20 @@ impl<P: Parts> Life<P> {
     self.silence.stuck_at(self.limits.stuck)
   }
 
-  /// When this side has been leaving for long enough: what still waits is not written any more.
+  /// When this side has been leaving for long enough: first the calls end, and after as long as a
+  /// carrier may take nothing what still waits is cut.
   fn leave_at(&self) -> Option<P::Instant> {
-    self.leave_by.filter(|_| self.stage == Stage::Leaving)
+    let by = self.leave_by.filter(|_| self.stage == Stage::Leaving)?;
+    if self.is_past_leaving {
+      by.checked_add_duration(self.limits.stuck)
+    } else {
+      Some(by)
+    }
+  }
+
+  /// Lower bound of open call deadlines.
+  fn call_at(&self) -> Option<P::Instant> {
+    self.call_due.filter(|_| self.is_open())
   }
 
   /// When the peer has to be asked for a sign of life.
@@ -1126,7 +1292,19 @@ impl<P: Parts> Life<P> {
 #[cfg(any(feature = "simulation", test))]
 impl<P: Parts> Life<P> {
   /// `asked`: what the form of the connection has asked for.
-  pub(super) fn check(&self, asked: usize) -> Result<(), super::Broken> {
+  pub(super) fn check(&self, asked: usize, is_writing: bool) -> Result<(), super::Broken> {
+    let limit_calls = match self.side {
+      Side::Server => self.limits.calls as usize,
+      Side::Client => {
+        if self.is_greeted {
+          self.peer_takes.calls as usize
+        } else {
+          0
+        }
+      }
+    };
+    self.table.check(self.side == Side::Server, limit_calls)?;
+
     let asked = [
       match &self.mine {
         Mine::Place(place) | Mine::Due(place) => place.asked(),
@@ -1139,6 +1317,7 @@ impl<P: Parts> Life<P> {
       self.hello.as_ref().map_or(0, Buffer::asked),
       self.theirs.as_ref().map_or(0, |theirs| theirs.body.asked()),
       self.refusals.asked(),
+      self.table.asked(),
     ]
     .into_iter()
     .fold(asked, usize::saturating_add);
@@ -1150,12 +1329,20 @@ impl<P: Parts> Life<P> {
         "what the connection has taken is what its buffers and tables have asked for",
       ),
       (
+        is_writing || self.writing_octets.is_none(),
+        "no writing octets handle stays behind once no frame is writing",
+      ),
+      (
         self.pongs.len() <= MOST_PONGS,
         "no more than 16 `PONG`s wait",
       ),
       (
         self.refusals.len() <= MOST_REFUSALS,
         "no more than 1,024 refusals wait",
+      ),
+      (
+        self.side == Side::Client || self.refusals.room() > 0,
+        "a server always has memory for a refusal",
       ),
       (
         self.patience.left() <= MOST_USELESS,
@@ -1195,12 +1382,33 @@ impl<P: Parts> Life<P> {
         "whoever is over has said so",
       ),
       (
+        !self.is_past_leaving || self.table.open_count() == 0,
+        "no call is open behind the time to leave",
+      ),
+      (
+        !self.is_over() || (self.table.open_count() == 0 && self.table.first_small().is_none()),
+        "a connection that is over has no open call and no owed small frame",
+      ),
+      (
         !self.events.is_closed || !self.is_reading(),
         "behind the last event nothing is read",
       ),
       (
         self.side == Side::Server || self.refusals.len() == 0,
         "only a server refuses calls",
+      ),
+      (
+        self.side == Side::Client || self.highest_taken <= self.calls.highest_or_zero(),
+        "highest_taken never exceeds the highest client OPEN seen",
+      ),
+      (
+        self.side == Side::Server
+          || self.calls.highest_or_zero() <= self.assigned.highest_or_zero(),
+        "sent client call number never exceeds assigned call number",
+      ),
+      (
+        self.answered <= self.calls.highest_or_zero(),
+        "nothing has come for a call that was never sent",
       ),
       (
         !self.is_cut || self.events.is_closed,
@@ -1231,8 +1439,11 @@ impl<P: Parts> Life<P> {
     self.silence.digest(digest, self.began);
     digest.moment(self.began, self.expires);
     digest.moment(self.began, self.leave_by);
+    digest.flag(self.is_past_leaving);
+    digest.moment(self.began, self.call_due);
     digest.number(u64::from(self.patience.left()));
     digest.number(self.patience.seconds());
+    digest.number(self.free_stops);
 
     let (mine, place) = match &self.mine {
       Mine::Place(_) => (0, None),
@@ -1247,6 +1458,8 @@ impl<P: Parts> Life<P> {
       digest.octets(farewell.words.as_slice());
     }
     digest.code(self.my_code);
+    digest.flag(self.away_number.is_some());
+    digest.number(self.away_number.map_or(0, Number::get));
 
     digest.flag(self.is_greeted);
     digest.octets(self.hello.as_ref().map_or(&[], Buffer::as_slice));
@@ -1256,7 +1469,16 @@ impl<P: Parts> Life<P> {
       digest.octets(theirs.body.as_slice());
     }
 
+    digest.number(u64::from(self.send_conn_room));
+    digest.number(u64::from(self.recv_conn_room));
     digest.number(self.calls.highest_or_zero().get());
+    digest.number(self.assigned.highest_or_zero().get());
+    digest.number(self.highest_taken.get());
+    digest.number(self.answered.get());
+    digest.flag(self.wants_free);
+    digest.octets(self.writing_octets());
+    digest.flag(self.is_held);
+
     digest.size(self.pongs.len());
     for pong in self.pongs.iter() {
       digest.octets(pong);
@@ -1264,11 +1486,13 @@ impl<P: Parts> Life<P> {
     // Not what was asked for them: how large a row is depends on the machine.
     digest.size(self.refusals.room());
     digest.flag(self.refusals.is_refused());
+    digest.flag(self.refusal_went);
     digest.size(self.refusals.len());
     for refusal in self.refusals.iter() {
       let (why, more) = match refusal.why {
         Why::Busy(after) => (0, after),
         Why::UnknownWord(word) => (1, Some(word)),
+        Why::Time => (2, None),
       };
       digest.number(refusal.call.get());
       digest.number(why);
@@ -1276,13 +1500,16 @@ impl<P: Parts> Life<P> {
       digest.number(u64::from(more.unwrap_or_default()));
     }
 
+    self.table.digest(digest, self.began);
+
     digest.flag(self.events.hello);
+    digest.flag(self.events.free);
     digest.code(self.events.away);
     digest.code(self.events.closed);
     digest.flag(self.events.is_closed);
   }
 }
 
-fn number_of(header: &Header) -> Number {
+pub(super) fn number_of(header: &Header) -> Number {
   Number::from_raw(header.number().unwrap_or(RawNumber::ZERO))
 }

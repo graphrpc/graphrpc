@@ -3,7 +3,8 @@
 use crate::{
   NoMemory, Parts,
   frame::{
-    Away, Form, FrameError, Header, Kind, MAX_BODY, PIPE_PREFACE, Ping, Pong, Room, Stop, TopicBody,
+    Away, Form, FrameError, Header, Kind, MAX_BODY, Number, PIPE_PREFACE, Ping, Pong, RawNumber,
+    Room, Stop, TopicBody,
   },
   memory::{Buffer, Own},
 };
@@ -84,6 +85,8 @@ pub(super) enum Keep {
   All,
   /// The first [`FRONT`] octets.
   Front,
+  /// Streamed straight into the call's growing item as octets arrive.
+  Item,
   Nothing,
 }
 
@@ -105,6 +108,8 @@ pub(super) enum Body<'a> {
   Gathered(Buffer),
   /// Its front alone.
   Front(Few<FRONT>),
+  /// Streamed directly into the call's growing item.
+  Item,
   /// Nothing.
   Gone,
 }
@@ -115,7 +120,7 @@ impl Body<'_> {
       Self::Whole(octets) => octets,
       Self::Few(few) | Self::Front(few) => few.as_slice(),
       Self::Gathered(buffer) => buffer.as_slice(),
-      Self::Gone => &[],
+      Self::Item | Self::Gone => &[],
     }
   }
 
@@ -128,9 +133,14 @@ impl Body<'_> {
   }
 
   /// Gives back the memory that it lies in.
-  pub(super) fn release<P: Parts>(self, own: &mut Own<P>) {
+  pub(super) fn release<P: Parts>(mut self, own: &mut Own<P>) {
+    self.uncount(own);
+  }
+
+  /// It is read now for the last time, and counts no more than one that the carrier still has.
+  pub(super) fn uncount<P: Parts>(&mut self, own: &mut Own<P>) {
     if let Self::Gathered(buffer) = self {
-      own.release(buffer);
+      own.uncount(buffer);
     }
   }
 }
@@ -253,12 +263,31 @@ impl Reader {
     rest: &mut &'a [u8],
     own: &mut Own<P>,
     marks: &mut Marks,
+    feed_item: impl FnOnce(Number, &'a [u8]),
   ) -> Result<Option<Come<'a>>, Header> {
     let At::Body { header, keep, left } = &mut self.at else {
       return Ok(None);
     };
     let header = *header;
     let length = header.length() as usize;
+
+    if *keep == Keep::Item {
+      if length == 0 {
+        return Ok(Some(self.whole(header, Body::Item)));
+      }
+      if rest.is_empty() {
+        return Ok(None);
+      }
+      let more = rest.split_off(..rest.len().min(*left)).unwrap_or_default();
+      let number = Number::from_raw(header.number().unwrap_or(RawNumber::ZERO));
+      feed_item(number, more);
+      *left = left.saturating_sub(more.len());
+      if *left > 0 {
+        return Ok(None);
+      }
+      return Ok(Some(self.whole(header, Body::Item)));
+    }
+
     let is_long = *keep == Keep::All && length > FRONT;
 
     if *left == length {
@@ -284,7 +313,7 @@ impl Reader {
     match keep {
       Keep::All if is_long => self.long.push(more),
       Keep::All | Keep::Front => self.few.push(more),
-      Keep::Nothing => {}
+      Keep::Item | Keep::Nothing => {}
     }
     *left = left.saturating_sub(more.len());
     if *left > 0 {
@@ -296,9 +325,18 @@ impl Reader {
       Keep::All if is_long => Body::Gathered(core::mem::take(&mut self.long)),
       Keep::All => Body::Few(few),
       Keep::Front => Body::Front(few),
+      Keep::Item => Body::Item,
       Keep::Nothing => Body::Gone,
     };
     Ok(Some(self.whole(header, body)))
+  }
+
+  /// Nothing is read any more, and what has come of a frame is dropped. Says how many octets had been
+  /// asked for it.
+  pub(super) fn let_go(&mut self) -> usize {
+    self.few.clear();
+    self.at = At::Head;
+    core::mem::take(&mut self.long).asked()
   }
 
   /// The last octet of a frame has come.
@@ -328,7 +366,7 @@ impl Reader {
         let kept = match keep {
           Keep::All => come,
           Keep::Front => come.min(FRONT),
-          Keep::Nothing => 0,
+          Keep::Item | Keep::Nothing => 0,
         };
         left > 0 && has == kept
       }
@@ -356,6 +394,7 @@ impl Reader {
       Keep::All => 0,
       Keep::Front => 1,
       Keep::Nothing => 2,
+      Keep::Item => 3,
     });
     if let Some(header) = header {
       digest.kind(header.kind());
