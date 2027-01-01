@@ -1353,6 +1353,10 @@ impl<P: Parts> Life<P> {
         "whoever waits for room has a time at which that ends",
       ),
       (
+        self.table.octets() <= self.limits.memory as usize,
+        "a connection keeps no more octets of the peer than it may",
+      ),
+      (
         self.window.adds_up(0),
         "the room of the connection is open or owed, and nobody holds any",
       ),

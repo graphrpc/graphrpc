@@ -70,6 +70,7 @@ marks! {
   TurnPassedOver: "a sender was named that could not go",
   TurnsHeld: "nobody was named though one could go",
   GiveFull: "give said Full",
+  MemoryMost: "a call ended or was refused, since the connection keeps as much as it may",
   CallSlow: "a call ended because nothing of it could go for too long",
   OpenFull: "open said Full, since too much waits to be sent",
 }

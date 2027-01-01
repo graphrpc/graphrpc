@@ -647,6 +647,15 @@ pub(crate) struct Slot<P: Parts> {
 }
 
 impl<P: Parts> Slot<P> {
+  /// How many octets of the peer this call keeps in memory: its items, and its head.
+  fn kept(&self) -> usize {
+    let head = self
+      .kept_head
+      .as_ref()
+      .map_or(0, |head| head.as_ref().len());
+    self.line.octets().saturating_add(head)
+  }
+
   const fn link(&self, row: Row) -> &Link {
     match row {
       Row::Small => &self.in_small,
@@ -745,6 +754,8 @@ pub(crate) struct CallTable<P: Parts> {
   by_number: Table<(Number, u32)>,
   /// How many calls can write a frame of an item as soon as the connection has room for one.
   ready_count: usize,
+  /// How many octets of the peer all calls keep together.
+  octets: usize,
   /// What the queues of all calls count together.
   waiting: u64,
   /// So much may wait of one call, and so much of all, before the program is told `Full`.
@@ -767,6 +778,7 @@ impl<P: Parts> CallTable<P> {
       slots_asked: 0,
       by_number: Table::new(),
       ready_count: 0,
+      octets: 0,
       waiting: 0,
       most_of_one: u64::from(limits.given),
       most_of_all: u64::from(limits.given_of_all),
@@ -791,6 +803,11 @@ impl<P: Parts> CallTable<P> {
 
   pub(crate) const fn running_handlers(&self) -> usize {
     self.running_handlers
+  }
+
+  /// How many octets of the peer all calls keep in memory.
+  pub(crate) const fn octets(&self) -> usize {
+    self.octets
   }
 
   /// So many of the octets that are out are the storage of this table. It stays when calls have gone,
@@ -828,13 +845,15 @@ impl<P: Parts> CallTable<P> {
     }
   }
 
-  /// Every change of what a call has in its queue goes through here: the sum of all changes together
-  /// with the part that this call has in it, and whoever waits for that is told.
+  /// Every change of what a call keeps of the peer, and of what it has in its queue, goes through
+  /// here: the sums of all calls change together with the parts that this one has in them, and whoever
+  /// waits for that is told.
   pub(crate) fn change<T>(&mut self, idx: usize, how: impl FnOnce(&mut Slot<P>) -> T) -> Option<T> {
     let slot = self.slot_mut(idx)?;
-    let had = slot.out.waiting();
+    let (kept, had) = (slot.kept(), slot.out.waiting());
     let done = how(slot);
-    let has = slot.out.waiting();
+    let (keeps, has) = (slot.kept(), slot.out.waiting());
+    self.octets = self.octets.saturating_sub(kept).saturating_add(keeps);
     self.waiting = self.waiting.saturating_sub(had).saturating_add(has);
     if has < had {
       self.tell_again(idx);
@@ -952,6 +971,7 @@ impl<P: Parts> CallTable<P> {
       out: OutQueue::new(),
     };
 
+    let keeps = slot.kept();
     let idx = if self.free_head != NONE {
       let idx = self.free_head as usize;
       if let Some(SlotEntry::Free { next_free }) = self.slots.get(idx) {
@@ -970,6 +990,7 @@ impl<P: Parts> CallTable<P> {
     let idx_u32 = u32::try_from(idx).unwrap_or(NONE);
     self.by_number.push((number, idx_u32));
 
+    self.octets = self.octets.saturating_add(keeps);
     self.active_count = self.active_count.saturating_add(1);
     if is_open {
       self.open_count = self.open_count.saturating_add(1);
@@ -1404,6 +1425,7 @@ impl<P: Parts> CallTable<P> {
     let mut untimed_marked = 0usize;
     let mut again_marked = 0usize;
     let mut waiting = 0u64;
+    let mut octets = 0usize;
 
     for (idx, entry) in self.slots.iter().enumerate() {
       let SlotEntry::Used(slot) = entry else {
@@ -1430,6 +1452,7 @@ impl<P: Parts> CallTable<P> {
       }
       again_marked = again_marked.saturating_add(usize::from(slot.in_again.is_in));
       waiting = waiting.saturating_add(slot.out.waiting());
+      octets = octets.saturating_add(slot.kept());
       let waits = slot.wants_again || slot.in_again.is_in;
       if waits && (slot.send_closed || slot.events & EVT_AGAIN != 0) {
         return Err(crate::connection::Broken::new(
@@ -1556,6 +1579,11 @@ impl<P: Parts> CallTable<P> {
       ));
     }
 
+    if octets != self.octets {
+      return Err(crate::connection::Broken::new(
+        "what all calls keep together is what each of them keeps",
+      ));
+    }
     if waiting != self.waiting {
       return Err(crate::connection::Broken::new(
         "what all queues count together is what each of them counts",

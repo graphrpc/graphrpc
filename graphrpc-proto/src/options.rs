@@ -47,6 +47,14 @@ pub struct Limits {
   /// The largest first item of a call, in octets. `HELLO` says it; for a server alone.
   pub request: u32,
 
+  /// So many octets of the peer are kept at most, all calls together: items that grow or that nobody
+  /// has taken yet, and heads. An item that would pass it ends its call as one does for which there is
+  /// no memory, and a call is refused with [`BUSY`](crate::record::Code::BUSY). The others go on.
+  ///
+  /// The tables of the connection, and what this side sends, do not count here. An item larger than
+  /// this never comes, whatever `item` says.
+  pub memory: u32,
+
   /// So many octets of one call may wait to be sent. From there on
   /// [`give`](crate::Connection::give) says [`Full`](crate::Refused::Full), until fewer do. Each item
   /// counts 32 octets more than it has. At least 1.
@@ -110,6 +118,7 @@ impl Limits {
     room_of_all: 4_194_304,
     item: 16_777_216,
     request: 1_048_576,
+    memory: 67_108_864,
     given: 262_144,
     given_of_all: 16_777_216,
     hello: Duration::from_secs(5),

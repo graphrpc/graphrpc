@@ -230,7 +230,10 @@ pub(crate) struct Line<P: Parts> {
   first: Option<Octets<P>>,
   rest: Table<Behind<P>>,
   growing: Option<<P::Memory as Memory>::Growing>,
+  /// How many octets the frames of the growing item have of which the head is there.
   growing_len: usize,
+  /// How many octets all items have, with the growing one.
+  octets: usize,
   /// So much room stays with the growing item, which stands behind a whole one.
   growing_held: u32,
   end: Option<LineEnd<P>>,
@@ -247,12 +250,18 @@ impl<P: Parts> Line<P> {
       rest: Table::new(),
       growing: None,
       growing_len: 0,
+      octets: 0,
       growing_held: 0,
       end: None,
       end_taken: false,
       has_taken_item: false,
       armed: true,
     }
+  }
+
+  /// How many octets this line keeps in memory.
+  pub(crate) const fn octets(&self) -> usize {
+    self.octets
   }
 
   pub(crate) const fn is_growing(&self) -> bool {
@@ -279,7 +288,8 @@ impl<P: Parts> Line<P> {
   ) -> Result<(), NoMemory> {
     let growing = own.memory().begin(first, most)?;
     self.growing = Some(growing);
-    self.growing_len = 0;
+    self.growing_len = first;
+    self.octets = self.octets.saturating_add(first);
     Ok(())
   }
 
@@ -289,17 +299,19 @@ impl<P: Parts> Line<P> {
     };
     if !octets.is_empty() {
       own.memory().add(growing, octets)?;
-      self.growing_len = self.growing_len.saturating_add(octets.len());
     }
     Ok(())
   }
 
   /// Makes room for the next frame of the growing item, which has so many octets.
   pub(crate) fn reserve_growing(&mut self, own: &mut Own<P>, more: usize) -> Result<(), NoMemory> {
-    match self.growing.as_mut() {
-      Some(growing) => own.memory().reserve(growing, more),
-      None => Ok(()),
-    }
+    let Some(growing) = self.growing.as_mut() else {
+      return Ok(());
+    };
+    own.memory().reserve(growing, more)?;
+    self.growing_len = self.growing_len.saturating_add(more);
+    self.octets = self.octets.saturating_add(more);
+    Ok(())
   }
 
   /// What a frame of the growing item has cost of the room of its call. Gives what of it goes back at
@@ -319,14 +331,19 @@ impl<P: Parts> Line<P> {
     let Some(growing) = self.growing.take() else {
       return Ok(false);
     };
-    self.growing_len = 0;
+    let len = core::mem::take(&mut self.growing_len);
     let held = core::mem::take(&mut self.growing_held);
-    let item = own.memory().whole(growing)?;
-    self.push_item(own, Behind { item, held })
+    let whole = own.memory().whole(growing);
+    let pushed = whole.and_then(|item| self.push_item(own, Behind { item, held }));
+    if pushed.is_err() {
+      self.octets = self.octets.saturating_sub(len);
+    }
+    pushed
   }
 
   pub(crate) fn drop_growing(&mut self) {
     self.growing = None;
+    self.octets = self.octets.saturating_sub(self.growing_len);
     self.growing_len = 0;
     self.growing_held = 0;
   }
@@ -360,6 +377,7 @@ impl<P: Parts> Line<P> {
   pub(crate) fn take(&mut self, own: &mut Own<P>) -> (Taken<P>, u32) {
     if let Some(item) = self.first.take() {
       self.has_taken_item = true;
+      self.octets = self.octets.saturating_sub(item.as_ref().len());
       let back = match own.take_first(&mut self.rest) {
         Some(next) => {
           self.first = Some(next.item);
@@ -391,6 +409,7 @@ impl<P: Parts> Line<P> {
   pub(crate) fn clear_all(&mut self, own: &mut Own<P>) {
     self.first = None;
     self.drop_growing();
+    self.octets = 0;
     self.end = None;
     self.armed = true;
     let rest = core::mem::replace(&mut self.rest, Table::new());
@@ -419,6 +438,17 @@ impl<P: Parts> Line<P> {
     if self.growing.is_none() && (self.growing_len != 0 || self.growing_held != 0) {
       return Err(crate::connection::Broken::new(
         "a line with no growing item has no octets and no room for one",
+      ));
+    }
+    let whole = self
+      .first
+      .iter()
+      .chain(self.rest.iter().map(|behind| &behind.item))
+      .map(|item| item.as_ref().len())
+      .fold(self.growing_len, usize::saturating_add);
+    if whole != self.octets {
+      return Err(crate::connection::Broken::new(
+        "what a line counts is what its items have",
       ));
     }
     if self.first.is_none() && self.growing_held != 0 {

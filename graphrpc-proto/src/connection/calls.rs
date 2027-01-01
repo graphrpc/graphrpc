@@ -86,13 +86,13 @@ impl<P: Parts> Life<P> {
   /// Ends the receive half of `idx`: drops any growing item, and when `drop_whole` is true also
   /// drops whole items waiting for `take`.
   pub(super) fn end_recv_half(&mut self, idx: usize, drop_whole: bool) {
-    if let Some(slot) = self.table.slot_mut(idx) {
+    self.table.change(idx, |slot| {
       if drop_whole {
         slot.line.clear_all(&mut self.own);
       } else {
         slot.line.drop_growing();
       }
-    }
+    });
     if drop_whole {
       self.table.withdraw_event(idx, EVT_SOMETHING);
     }
@@ -136,12 +136,12 @@ impl<P: Parts> Life<P> {
           not_begun: !has_begun,
           after: self.after_of(code),
         };
-        if let Some(slot) = self.table.slot_mut(idx) {
+        self.table.change(idx, |slot| {
           slot.kept_head = None;
           slot.line.drop_growing();
           slot.clear_owed(&mut self.own);
           slot.owes_fail = Some(fail);
-        }
+        });
         self.table.sync_small(idx);
         self.notify_server_stopped(idx, code, opened_given, had_opened_bit, was_asked);
       }
@@ -151,18 +151,17 @@ impl<P: Parts> Life<P> {
           Some(slot) => (slot.opened_given, slot.events & EVT_OPENED != 0),
           None => return,
         };
-        if let Some(slot) = self.table.slot_mut(idx) {
+        self.table.change(idx, |slot| {
           slot.kept_head = None;
           slot.line.drop_growing();
           slot.clear_owed(&mut self.own);
-        }
+        });
         self.table.sync_small(idx);
         self.notify_server_stopped(idx, code, opened_given, had_opened_bit, was_asked);
       }
 
       EndCall::ClientFail { failed, owes_stop } => {
-        let mut raise_something = false;
-        if let Some(slot) = self.table.slot_mut(idx) {
+        let raises = self.table.change(idx, |slot| {
           slot.kept_head = None;
           let open_sent = slot.open_sent;
           slot.clear_owed(&mut self.own);
@@ -171,18 +170,16 @@ impl<P: Parts> Life<P> {
           {
             slot.owes_stop = Some(code);
           }
-          if slot.line.set_end(LineEnd::Failed(failed)) {
-            raise_something = true;
-          }
-        }
+          slot.line.set_end(LineEnd::Failed(failed))
+        });
         self.table.sync_small(idx);
-        if raise_something {
+        if raises == Some(true) {
           self.table.raise_event(idx, EVT_SOMETHING);
         }
       }
 
       EndCall::ClientStop { code } => {
-        if let Some(slot) = self.table.slot_mut(idx) {
+        self.table.change(idx, |slot| {
           slot.stopped_by_program = true;
           slot.kept_head = None;
           slot.line.clear_all(&mut self.own);
@@ -191,7 +188,7 @@ impl<P: Parts> Life<P> {
           if open_sent {
             slot.owes_stop = Some(code);
           }
-        }
+        });
         self.table.clear_events(idx);
         self.table.sync_small(idx);
       }
@@ -209,11 +206,13 @@ impl<P: Parts> Life<P> {
     if self.table.slot(idx).is_some_and(|slot| !slot.handler_runs) {
       self.table.withdraw_event(idx, EVT_SOMETHING);
     }
+    self.table.change(idx, |slot| {
+      slot.kept_head = None;
+      slot.line.drop_growing();
+    });
     let Some(slot) = self.table.slot_mut(idx) else {
       return;
     };
-    slot.kept_head = None;
-    slot.line.drop_growing();
     if !was_asked || slot.over_called {
       return;
     }
@@ -237,9 +236,9 @@ impl<P: Parts> Life<P> {
     if !opened_given && had_opened_bit {
       // `Opened` was never given out yet: neither `Opened` nor `Stopped` is said.
       self.table.clear_events(idx);
-      if let Some(slot) = self.table.slot_mut(idx) {
-        slot.line.clear_all(&mut self.own);
-      }
+      self
+        .table
+        .change(idx, |slot| slot.line.clear_all(&mut self.own));
       return;
     }
 
@@ -374,6 +373,10 @@ impl<P: Parts> Life<P> {
       return Ok(Some(Why::Busy(self.busy_after)));
     }
 
+    if !self.may_keep(body.len()) {
+      return Ok(Some(Why::Busy(self.busy_after)));
+    }
+
     let Ok(kept_head) = self.own.store_octets(body) else {
       self.marks.set(Mark::CallRefusedMemory);
       return Ok(Some(Why::Busy(self.busy_after)));
@@ -497,21 +500,27 @@ impl<P: Parts> Life<P> {
         }
 
         // All that the frame has is asked for at its head, so that it costs the same in every cut.
-        let has_room = if slot.line.is_growing() {
-          slot.line.reserve_growing(&mut self.own, length)
+        let has_memory = if self.may_keep(length) {
+          self.table.change(idx, |slot| {
+            if slot.line.is_growing() {
+              slot.line.reserve_growing(&mut self.own, length)?;
+            } else {
+              slot.line.begin_growing(&mut self.own, length, most)?;
+            }
+            Ok::<_, NoMemory>(slot.line.hold(cost))
+          })
         } else {
-          slot.line.begin_growing(&mut self.own, length, most)
+          None
         };
-        if has_room.is_err() {
+        let Some(Ok(back)) = has_memory else {
           self.marks.set(Mark::CallItemNoMem);
           self.end_call_item_no_memory(idx);
           return Ok(Judgement::Pass);
-        }
+        };
 
         if does == Does::TakeLast {
           self.table.close_window(idx);
         } else {
-          let back = slot.line.hold(cost);
           self.table.give_room_back(idx, back);
         }
         Ok(Judgement::Item)
@@ -609,8 +618,7 @@ impl<P: Parts> Life<P> {
 
     let finished = self
       .table
-      .slot_mut(idx)
-      .map(|slot| slot.line.finish_growing(&mut self.own));
+      .change(idx, |slot| slot.line.finish_growing(&mut self.own));
     let raise_something = match finished {
       Some(Ok(raised)) => raised,
       Some(Err(NoMemory)) => {
@@ -1269,9 +1277,9 @@ impl<P: Parts> Life<P> {
     let Some(idx) = self.table.resolve(call) else {
       return Taken::Nothing;
     };
-    let (taken, back) = match self.table.slot_mut(idx) {
-      Some(slot) => slot.line.take(&mut self.own),
-      None => return Taken::Nothing,
+    let took = self.table.change(idx, |slot| slot.line.take(&mut self.own));
+    let Some((taken, back)) = took else {
+      return Taken::Nothing;
     };
     self.table.give_room_back(idx, back);
     // A caller that has the end of its call may have forgotten it, and hears nothing more of it.
@@ -1352,13 +1360,9 @@ impl<P: Parts> Life<P> {
     if let Some(slot) = self.table.slot_mut(idx) {
       slot.has_in_turns |= enters;
       slot.send_closed = last;
-      if self.side == Side::Server {
-        slot.has_begun = true;
-        slot.kept_head = None;
-        if slot.is_subscription {
-          slot.deadline = None;
-        }
-      }
+    }
+    if self.side == Side::Server {
+      self.has_begun(idx);
     }
     if len == 0 {
       self.marks.set(Mark::CallEmptyItem);
@@ -1437,10 +1441,10 @@ impl<P: Parts> Life<P> {
   /// stays as it is.
   fn let_go_of(&mut self, idx: usize) {
     self.marks.set(Mark::CallLetGo);
-    if let Some(slot) = self.table.slot_mut(idx) {
+    self.table.change(idx, |slot| {
       slot.stopped_by_program = true;
       slot.line.clear_all(&mut self.own);
-    }
+    });
     self.table.clear_events(idx);
     self.try_free_place(idx);
   }
@@ -1449,19 +1453,24 @@ impl<P: Parts> Life<P> {
     let Some(idx) = self.table.resolve(call) else {
       return false;
     };
-    let Some(slot) = self.table.slot_mut(idx) else {
-      return false;
-    };
-    if slot.state.is_over() || slot.send_closed {
+    let slot = self.table.slot(idx);
+    if slot.is_none_or(|slot| slot.state.is_over() || slot.send_closed) {
       return false;
     }
-    slot.has_begun = true;
-    slot.kept_head = None;
-    if slot.is_subscription {
-      slot.deadline = None;
-    }
+    self.has_begun(idx);
     self.table.set_handler_runs(idx, true);
     true
+  }
+
+  /// Somebody works on this call, or its answer has begun.
+  fn has_begun(&mut self, idx: usize) {
+    self.table.change(idx, |slot| {
+      slot.has_begun = true;
+      slot.kept_head = None;
+      if slot.is_subscription {
+        slot.deadline = None;
+      }
+    });
   }
 
   pub(super) fn fail(&mut self, call: Call, failure: &Failure<'_>, when: When) {
@@ -1509,13 +1518,13 @@ impl<P: Parts> Life<P> {
       return;
     };
     self.table.set_handler_runs(idx, false);
-    let needs_internal = match self.table.slot_mut(idx) {
-      Some(slot) => {
-        slot.over_called = true;
-        slot.line.clear_all(&mut self.own);
-        !slot.state.is_over() && !slot.send_closed
-      }
-      None => return,
+    let needs_internal = self.table.change(idx, |slot| {
+      slot.over_called = true;
+      slot.line.clear_all(&mut self.own);
+      !slot.state.is_over() && !slot.send_closed
+    });
+    let Some(needs_internal) = needs_internal else {
+      return;
     };
     self.table.close_window(idx);
     self.table.clear_events(idx);

@@ -11,6 +11,7 @@ use crate::{
 use super::{
   few::Few,
   life::{LEAST, Life},
+  marks::Mark,
   writer::Frame,
 };
 
@@ -36,6 +37,16 @@ impl<P: Parts> Life<P> {
       self.useless()?;
     }
     Ok(())
+  }
+
+  /// Whether so many octets more of the peer may be kept.
+  pub(super) fn may_keep(&mut self, more: usize) -> bool {
+    let sum = self.table.octets().checked_add(more);
+    let may = sum.is_some_and(|sum| sum <= self.limits.memory as usize);
+    if !may {
+      self.marks.set(Mark::MemoryMost);
+    }
+    may
   }
 
   /// Whether a `ROOM` for the connection has to go. Whoever leaves and has no open call needs nothing

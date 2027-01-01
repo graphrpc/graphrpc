@@ -133,6 +133,25 @@ impl Budget {
   }
 }
 
+impl Budget {
+  /// An item that came in many frames may have been given twice its octets. What lies beyond them goes
+  /// back, by a move into a block of the right size. Without memory for that one it stays as it is, and
+  /// counts what it has.
+  fn fits(&mut self, item: &mut Counted) {
+    let len = item.octets.len();
+    if item.asked <= len {
+      return;
+    }
+    let mut octets = Vec::new();
+    if ask(self, len, || octets.try_reserve_exact(len).is_ok()).is_err() {
+      return;
+    }
+    octets.extend_from_slice(&item.octets);
+    item.octets = octets;
+    self.back(core::mem::replace(&mut item.asked, len));
+  }
+}
+
 /// Gives `octets` back to the shared sum.
 fn give_back(taken: &AtomicUsize, octets: usize) {
   if octets == 0 {
@@ -262,6 +281,7 @@ impl Memory for Budget {
       drop(item);
       return Ok(inline);
     }
+    self.fits(&mut item.inner);
     self.take(Counted::BLOCK)?;
     item.inner.asked = item.inner.asked.saturating_add(Counted::BLOCK);
     packvec::Bytes::try_from_owner_in(item.inner, packvec::DEFAULT_ALLOC).map_err(|_| NoMemory)
