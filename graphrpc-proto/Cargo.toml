@@ -9,7 +9,7 @@ documentation = "https://docs.rs/graphrpc-proto"
 description = "Sans-I/O protocol state machine and wire framing for GraphRPC."
 keywords = ["rpc", "graphql", "protocol", "sans-io", "no-std"]
 categories = ["network-programming", "no-std", "no-std::no-alloc"]
-publish = false
+readme = "../README.md"
 
 # The tiers. With no feature the crate is `no_std` and allocates nothing; `alloc` adds the heap
 # types and `std` the standard library, and the two are independent: `std` does not imply `alloc`.
@@ -20,6 +20,10 @@ publish = false
 default = ["std"]
 std = []
 alloc = []
+
+# Lets a simulator look into the machine. What stands behind it is public and may change in any
+# version; without it nothing of it is compiled.
+simulation = []
 
 [dependencies]
 

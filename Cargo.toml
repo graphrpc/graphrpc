@@ -1,10 +1,12 @@
 [workspace]
 members = [
   "graphrpc-proto",
+  "graphrpc-sim",
   "benches/baseline",
 ]
 default-members = [
   "graphrpc-proto",
+  "graphrpc-sim",
 ]
 exclude = [
   "fuzz",
@@ -12,7 +14,7 @@ exclude = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
