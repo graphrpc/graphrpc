@@ -2202,6 +2202,11 @@ fn calls_from_a_seed() {
         "an OPEN was refused because memory was tight",
         "an incoming item exceeded the negotiated limit",
         "fail fell back to bare code for size or memory",
+        // Little is given here, and all of it is taken: `room.rs` is for these.
+        "give said Full",
+        "a call ended or was refused, since the connection keeps as much as it may",
+        "a call ended because nothing of it could go for too long",
+        "open said Full, since too much waits to be sent",
       ]
     );
   }

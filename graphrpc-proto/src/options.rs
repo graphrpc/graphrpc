@@ -36,6 +36,9 @@ pub struct Limits {
   pub calls: u32,
 
   /// The room of a new call towards this side, in octets. `HELLO` says it.
+  ///
+  /// The least reading rate that keeps a call alive is a sixteenth of the receiver's `room` in the
+  /// sender's [`slow`](Self::slow).
   pub room: u32,
 
   /// The room of the whole connection towards this side, in octets. `HELLO` says it.
@@ -46,6 +49,28 @@ pub struct Limits {
 
   /// The largest first item of a call, in octets. `HELLO` says it; for a server alone.
   pub request: u32,
+
+  /// So many octets of the peer are kept at most, all calls together: items that grow or that nobody
+  /// has taken yet, and heads. An item that would pass it ends its call as one does for which there is
+  /// no memory, and a call is refused with [`BUSY`](crate::record::Code::BUSY). The others go on.
+  ///
+  /// The tables of the connection, what this side sends, and the words of a `FAIL` (up to 16 KiB
+  /// for a call) do not count here. An item larger than this never comes, whatever `item` says.
+  pub memory: u32,
+
+  /// So many octets of one call may wait to be sent. From there on
+  /// [`give`](crate::Connection::give) says [`Full`](crate::Refused::Full), until fewer do. Each item
+  /// counts 32 octets more than it has. At least 1.
+  ///
+  /// An item is taken whole as long as less than this waits, so one may go above.
+  pub given: u32,
+
+  /// The same for all calls together. [`open`](crate::Connection::open) says `Full` too.
+  ///
+  /// A call of which nothing waits may always give one item, whatever waits of the others; this
+  /// sum decides from its second item on, so what waits across all calls is at most this sum and
+  /// one item for each call.
+  pub given_of_all: u32,
 
   /// How long the peer has until its `HELLO` is whole. Then the connection ends with
   /// [`TIME`](crate::record::Code::TIME).
@@ -66,6 +91,16 @@ pub struct Limits {
   /// behind `quiet` is then the first that waits, so a dead carrier is found within `quiet` and
   /// `stuck` together.
   pub stuck: Duration,
+
+  /// How long an item may wait without one octet of it going, since the peer gives no room. Then the
+  /// call ends with [`SLOW`](crate::record::Code::SLOW).
+  ///
+  /// It is so for a call that has no time of its own, such as a subscription. Every other one waits
+  /// until its time is over.
+  ///
+  /// `slow` counts from the first octet of the last frame that began to go for the call. The least
+  /// rate that goes on is a sixteenth of the receiver's [`room`](Self::room) in the sender's `slow`.
+  pub slow: Duration,
 
   /// How long a call may run at a server when the caller says no shorter time. `None`: no limit.
   ///
@@ -93,10 +128,14 @@ impl Limits {
     room_of_all: 4_194_304,
     item: 16_777_216,
     request: 1_048_576,
+    memory: 67_108_864,
+    given: 262_144,
+    given_of_all: 16_777_216,
     hello: Duration::from_secs(5),
     quiet: Duration::from_secs(25),
     answer: Duration::from_secs(10),
     stuck: Duration::from_secs(30),
+    slow: Duration::from_secs(30),
     time: Some(Duration::from_secs(30)),
   };
 
@@ -118,6 +157,8 @@ impl Limits {
       room_of_all: self.room_of_all.max(least.room_of_all),
       item: self.item.max(least.item),
       request: self.request.max(least.request),
+      given: self.given.max(1),
+      given_of_all: self.given_of_all.max(1),
       quiet: self.quiet.max(Self::LEAST_QUIET),
       ..self
     }

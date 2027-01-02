@@ -36,7 +36,7 @@ const TOPIC: u8 = 0x0c;
 /// More than there are frames without a use that a peer may send at once.
 const MANY: u64 = MOST_USELESS as u64 + 76;
 
-fn frame(kind: u8, call: u64, body: &[u8]) -> Vec<u8> {
+pub(super) fn frame(kind: u8, call: u64, body: &[u8]) -> Vec<u8> {
   let mut octets = vec![kind];
   octets.extend(varint(call));
   octets.extend(varint(body.len() as u64));
@@ -79,7 +79,7 @@ fn refusing_server(budget: &Budget) -> Tried<Server, Refusing> {
 }
 
 /// The call that a server has just heard of.
-fn opened<P: Parts<Instant = Duration>>(server: &mut Tried<Server, P>) -> Call {
+pub(super) fn opened<P: Parts<Instant = Duration>>(server: &mut Tried<Server, P>) -> Call {
   let opened = server.events().into_iter().find_map(|event| match event {
     Event::Opened(call) => Some(call),
     _ => None,
@@ -571,7 +571,10 @@ fn nothing_of_an_item_comes_behind_over() {
     assert_eq!(server.conn.take(call), Taken::Nothing);
   }
   assert_eq!(server.events(), []);
-  assert_eq!(server.says(at(0)), frame(END, 2, &[]));
+  assert_eq!(
+    server.says(at(0)),
+    [frame(STOP, 2, &[0]), frame(END, 2, &[])].concat()
+  );
 }
 
 #[test]
@@ -1344,6 +1347,7 @@ fn nobody_is_asked_without_room_for_any() {
   };
   let mut server = server_of(CountingTurns { memory, turns });
   server.conn.life.send_conn_room = 1_055;
+  server.conn.life.short_since = Some(at(0));
   for n in 1..=200 {
     let call = begun(&mut server, 2 * n, true);
     let item = bytes(&[7; 2_000]);

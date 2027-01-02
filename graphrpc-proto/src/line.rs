@@ -215,12 +215,27 @@ pub(crate) enum LineEnd<P: Parts> {
   Failed(Failed<P>),
 }
 
+/// A whole item that stands behind another one.
+struct Behind<P: Parts> {
+  item: Octets<P>,
+  /// So much room of its call stays with it until it is the first.
+  held: u32,
+}
+
 /// The incoming item line of one call: whole items, perhaps one growing, perhaps an end.
+///
+/// The item that the program reads next, whole or growing, holds no room of its call: so an item of
+/// any length can come. Those behind it hold what their frames have cost.
 pub(crate) struct Line<P: Parts> {
   first: Option<Octets<P>>,
-  rest: Table<Octets<P>>,
+  rest: Table<Behind<P>>,
   growing: Option<<P::Memory as Memory>::Growing>,
+  /// How many octets the frames of the growing item have of which the head is there.
   growing_len: usize,
+  /// How many octets all items have, with the growing one.
+  octets: usize,
+  /// So much room stays with the growing item, which stands behind a whole one.
+  growing_held: u32,
   end: Option<LineEnd<P>>,
   end_taken: bool,
   has_taken_item: bool,
@@ -235,11 +250,18 @@ impl<P: Parts> Line<P> {
       rest: Table::new(),
       growing: None,
       growing_len: 0,
+      octets: 0,
+      growing_held: 0,
       end: None,
       end_taken: false,
       has_taken_item: false,
       armed: true,
     }
+  }
+
+  /// How many octets this line keeps in memory.
+  pub(crate) const fn octets(&self) -> usize {
+    self.octets
   }
 
   pub(crate) const fn is_growing(&self) -> bool {
@@ -266,7 +288,8 @@ impl<P: Parts> Line<P> {
   ) -> Result<(), NoMemory> {
     let growing = own.memory().begin(first, most)?;
     self.growing = Some(growing);
-    self.growing_len = 0;
+    self.growing_len = first;
+    self.octets = self.octets.saturating_add(first);
     Ok(())
   }
 
@@ -276,17 +299,29 @@ impl<P: Parts> Line<P> {
     };
     if !octets.is_empty() {
       own.memory().add(growing, octets)?;
-      self.growing_len = self.growing_len.saturating_add(octets.len());
     }
     Ok(())
   }
 
   /// Makes room for the next frame of the growing item, which has so many octets.
   pub(crate) fn reserve_growing(&mut self, own: &mut Own<P>, more: usize) -> Result<(), NoMemory> {
-    match self.growing.as_mut() {
-      Some(growing) => own.memory().reserve(growing, more),
-      None => Ok(()),
+    let Some(growing) = self.growing.as_mut() else {
+      return Ok(());
+    };
+    own.memory().reserve(growing, more)?;
+    self.growing_len = self.growing_len.saturating_add(more);
+    self.octets = self.octets.saturating_add(more);
+    Ok(())
+  }
+
+  /// What a frame of the growing item has cost of the room of its call. Gives what of it goes back at
+  /// once: all, where the program reads this item next, and else nothing.
+  pub(crate) const fn hold(&mut self, cost: u32) -> u32 {
+    if self.first.is_none() {
+      return cost;
     }
+    self.growing_held = self.growing_held.saturating_add(cost);
+    0
   }
 
   /// Finishes the growing item and pushes it onto the line.
@@ -296,19 +331,27 @@ impl<P: Parts> Line<P> {
     let Some(growing) = self.growing.take() else {
       return Ok(false);
     };
-    self.growing_len = 0;
-    let item = own.memory().whole(growing)?;
-    self.push_item(own, item)
+    let len = core::mem::take(&mut self.growing_len);
+    let held = core::mem::take(&mut self.growing_held);
+    let whole = own.memory().whole(growing);
+    let pushed = whole.and_then(|item| self.push_item(own, Behind { item, held }));
+    if pushed.is_err() {
+      self.octets = self.octets.saturating_sub(len);
+    }
+    pushed
   }
 
   pub(crate) fn drop_growing(&mut self) {
     self.growing = None;
+    self.octets = self.octets.saturating_sub(self.growing_len);
     self.growing_len = 0;
+    self.growing_held = 0;
   }
 
-  fn push_item(&mut self, own: &mut Own<P>, item: Octets<P>) -> Result<bool, NoMemory> {
+  /// Where nothing stands in front of it, it has given its room back while it grew.
+  fn push_item(&mut self, own: &mut Own<P>, item: Behind<P>) -> Result<bool, NoMemory> {
     if self.first.is_none() {
-      self.first = Some(item);
+      self.first = Some(item.item);
     } else {
       own.grow(&mut self.rest, usize::MAX)?;
       self.rest.push(item);
@@ -329,23 +372,32 @@ impl<P: Parts> Line<P> {
     core::mem::take(&mut self.armed)
   }
 
-  /// Takes the next item or end from this line.
-  pub(crate) fn take(&mut self, own: &mut Own<P>) -> Taken<P> {
+  /// Takes the next item or end from this line. Gives with it what goes back of the room of the call:
+  /// the next item is the first now, and what has stayed with it is free.
+  pub(crate) fn take(&mut self, own: &mut Own<P>) -> (Taken<P>, u32) {
     if let Some(item) = self.first.take() {
-      self.first = own.take_first(&mut self.rest);
       self.has_taken_item = true;
-      return Taken::Item(item);
+      self.octets = self.octets.saturating_sub(item.as_ref().len());
+      let back = match own.take_first(&mut self.rest) {
+        Some(next) => {
+          self.first = Some(next.item);
+          next.held
+        }
+        None => core::mem::take(&mut self.growing_held),
+      };
+      return (Taken::Item(item), back);
     }
     if let Some(end) = self.end.take() {
       self.end_taken = true;
-      return match end {
+      let taken = match end {
         LineEnd::End => Taken::End,
         LineEnd::Cut(code) => Taken::Cut(code),
         LineEnd::Failed(failed) => Taken::Failed(failed.with_taken(self.has_taken_item)),
       };
+      return (taken, 0);
     }
     self.armed = true;
-    Taken::Nothing
+    (Taken::Nothing, 0)
   }
 
   /// What was there has been taken before the program was told of it, so it is told of the next.
@@ -357,6 +409,7 @@ impl<P: Parts> Line<P> {
   pub(crate) fn clear_all(&mut self, own: &mut Own<P>) {
     self.first = None;
     self.drop_growing();
+    self.octets = 0;
     self.end = None;
     self.armed = true;
     let rest = core::mem::replace(&mut self.rest, Table::new());
@@ -368,6 +421,13 @@ impl<P: Parts> Line<P> {
     self.rest.asked()
   }
 
+  /// How much room of the call stays with items.
+  #[cfg(any(feature = "simulation", test))]
+  pub(crate) fn held(&self) -> u32 {
+    let behind = self.rest.iter().map(|behind| behind.held);
+    behind.fold(self.growing_held, u32::saturating_add)
+  }
+
   #[cfg(any(feature = "simulation", test))]
   pub(crate) fn check(&self) -> Result<(), crate::connection::Broken> {
     if self.first.is_none() && !self.rest.is_empty() {
@@ -375,9 +435,25 @@ impl<P: Parts> Line<P> {
         "an empty line head has no overflow items behind it",
       ));
     }
-    if self.growing.is_none() && self.growing_len != 0 {
+    if self.growing.is_none() && (self.growing_len != 0 || self.growing_held != 0) {
       return Err(crate::connection::Broken::new(
-        "a line with no growing item has zero growing length",
+        "a line with no growing item has no octets and no room for one",
+      ));
+    }
+    let whole = self
+      .first
+      .iter()
+      .chain(self.rest.iter().map(|behind| &behind.item))
+      .map(|item| item.as_ref().len())
+      .fold(self.growing_len, usize::saturating_add);
+    if whole != self.octets {
+      return Err(crate::connection::Broken::new(
+        "what a line counts is what its items have",
+      ));
+    }
+    if self.first.is_none() && self.growing_held != 0 {
+      return Err(crate::connection::Broken::new(
+        "the item that is read next holds no room of its call",
       ));
     }
     if self.end.is_some() && self.end_taken {
@@ -395,11 +471,13 @@ impl<P: Parts> Line<P> {
     if let Some(first) = &self.first {
       digest.octets(first.as_ref());
     }
-    for item in self.rest.iter() {
-      digest.octets(item.as_ref());
+    for behind in self.rest.iter() {
+      digest.octets(behind.item.as_ref());
+      digest.number(u64::from(behind.held));
     }
     digest.flag(self.growing.is_some());
     digest.size(self.growing_len);
+    digest.number(u64::from(self.growing_held));
     match &self.end {
       None => digest.number(0),
       Some(LineEnd::End) => digest.number(1),

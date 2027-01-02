@@ -1,4 +1,4 @@
-//! The table of open calls, their outgoing queues, small-frame marks, and pending events.
+//! The table of open calls, small-frame marks, and pending events.
 
 #![deny(
   clippy::arithmetic_side_effects,
@@ -14,23 +14,63 @@ use core::fmt;
 use std::vec::Vec;
 
 use crate::{
-  Event, NoMemory, Octets, Parts, Turns,
+  Event, Limits, NoMemory, Octets, Parts, Turns,
   call::{Answerer, Asker},
   connection::few::Few,
-  frame::{Kind, MAX_BODY, Number},
+  frame::Number,
   line::Line,
   memory::{Buffer, Own, Table},
+  queue::OutQueue,
   record::{Code, Failure},
+  window::Window,
 };
 
 /// Sentinel for an absent intrusive-list index.
 const NONE: u32 = u32::MAX;
 
-/// The least piece of a multi-frame item that a sender writes.
-const LEAST_PIECE: usize = 1_024;
+/// The rows in which calls stand, each in the order in which they came. Standing in one takes no
+/// memory: the links lie in the place of the call.
+#[derive(Clone, Copy)]
+enum Row {
+  /// They owe small frames.
+  Small,
+  /// The program has not been told yet what has happened to them.
+  Events,
+  /// An item has begun to wait for room, and nobody has said since when.
+  Untimed,
+  /// Their program was told `Full`, and only what all calls together have waiting is in the way.
+  Again,
+}
 
-/// Counted overhead of every `ITEM_PIECE`, `ITEM`, and `ITEM_LAST` frame.
-pub(crate) const FRAME_OVERHEAD: u32 = 32;
+/// The first and the last call of a [`Row`].
+#[derive(Clone, Copy)]
+struct Ends {
+  head: u32,
+  tail: u32,
+}
+
+impl Ends {
+  const EMPTY: Self = Self {
+    head: NONE,
+    tail: NONE,
+  };
+}
+
+/// The neighbours of a call in a [`Row`], if it stands there.
+#[derive(Clone, Copy)]
+struct Link {
+  prev: u32,
+  next: u32,
+  is_in: bool,
+}
+
+impl Link {
+  const OUT: Self = Self {
+    prev: NONE,
+    next: NONE,
+    is_in: false,
+  };
+}
 
 /// Event bitmask constants, ordered as [`Connection::poll`](crate::Connection::poll) emits them.
 pub(crate) const EVT_OPENED: u8 = 1 << 0;
@@ -69,7 +109,7 @@ impl Call {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum Refused {
-  /// The peer's limit is reached, or its `HELLO` has not arrived yet.
+  /// The peer's limit is reached, its `HELLO` has not arrived yet, or too much waits to be sent.
   Full,
   /// The call, direction, or connection has ended.
   Over,
@@ -247,234 +287,6 @@ impl OwedFail {
   }
 }
 
-/// How the outgoing item queue of a call ends once its items are written.
-pub(crate) enum OutEnd {
-  None,
-  Last,
-  End,
-  Fail(OwedFail),
-}
-
-/// One queued outgoing item and how many of its octets have already begun writing.
-struct OutItem<P: Parts> {
-  octets: Octets<P>,
-  sent: usize,
-}
-
-/// What the next piece of a queued item would be, without mutating the queue.
-#[derive(Clone, Copy)]
-pub(crate) struct PiecePlan {
-  pub(crate) kind: Kind,
-  pub(crate) len: usize,
-  pub(crate) cost: u32,
-}
-
-/// Result of committing the first octet of a queued item piece.
-pub(crate) struct TakenPiece<P: Parts> {
-  pub(crate) kind: Kind,
-  pub(crate) octets: Octets<P>,
-  pub(crate) start: usize,
-  pub(crate) end: usize,
-  pub(crate) cost: u32,
-  pub(crate) drained_end: OutEnd,
-}
-
-/// The outgoing item queue of one call.
-pub(crate) struct OutQueue<P: Parts> {
-  first: Option<OutItem<P>>,
-  rest: Table<OutItem<P>>,
-  end: OutEnd,
-}
-
-impl<P: Parts> OutQueue<P> {
-  pub(crate) const fn new() -> Self {
-    Self {
-      first: None,
-      rest: Table::new(),
-      end: OutEnd::None,
-    }
-  }
-
-  pub(crate) const fn is_empty(&self) -> bool {
-    self.first.is_none()
-  }
-
-  /// Pushes an item onto the queue. Sets `OutEnd::Last` when `last` is true.
-  pub(crate) fn push(
-    &mut self,
-    own: &mut Own<P>,
-    octets: Octets<P>,
-    last: bool,
-  ) -> Result<(), Back<P>> {
-    let item = OutItem { octets, sent: 0 };
-    if self.first.is_none() {
-      self.first = Some(item);
-    } else if own.grow(&mut self.rest, usize::MAX).is_err() {
-      return Err(Back {
-        why: Refused::NoMemory,
-        octets: item.octets,
-      });
-    } else {
-      self.rest.push(item);
-    }
-    if last {
-      self.end = OutEnd::Last;
-    }
-    Ok(())
-  }
-
-  /// Records `END` behind the queued items.
-  pub(crate) fn set_end(&mut self) {
-    self.end = OutEnd::End;
-  }
-
-  /// Records `FAIL` behind the queued items.
-  pub(crate) fn set_fail(&mut self, fail: OwedFail) {
-    self.end = OutEnd::Fail(fail);
-  }
-
-  /// What the least frame costs with which the item in front can go on, if there is one: with so much
-  /// room [`plan_piece`](Self::plan_piece) finds a piece, and with less it does not.
-  fn need(&self) -> Option<u32> {
-    let item = self.first.as_ref()?;
-    Some(need_of(
-      item.octets.as_ref().len().saturating_sub(item.sent),
-    ))
-  }
-
-  /// Plans the next counted frame from the front item given `left` room octets, without mutating.
-  pub(crate) fn plan_piece(&self, left: u32) -> Option<PiecePlan> {
-    let item = self.first.as_ref()?;
-    let avail = left.checked_sub(FRAME_OVERHEAD)?;
-    let rest = item.octets.as_ref().len().saturating_sub(item.sent);
-    let max_body = usize::try_from(avail.min(MAX_BODY)).unwrap_or(MAX_BODY as usize);
-    let n = rest.min(max_body);
-    if n < rest && n < LEAST_PIECE {
-      return None;
-    }
-    let kind = if n < rest {
-      Kind::ItemPiece
-    } else if self.rest.is_empty() && matches!(self.end, OutEnd::Last) {
-      Kind::ItemLast
-    } else {
-      Kind::Item
-    };
-    let n_u32 = u32::try_from(n).ok()?;
-    let cost = n_u32.checked_add(FRAME_OVERHEAD)?;
-    Some(PiecePlan { kind, len: n, cost })
-  }
-
-  /// Commits the planned piece at its first octet.
-  pub(crate) fn take_piece(&mut self, own: &mut Own<P>, left: u32) -> Option<TakenPiece<P>> {
-    let plan = self.plan_piece(left)?;
-    let item = self.first.as_mut()?;
-    let start = item.sent;
-    let end = start.saturating_add(plan.len);
-    let total = item.octets.as_ref().len();
-    if end < total {
-      item.sent = end;
-      let octets = item.octets.clone();
-      return Some(TakenPiece {
-        kind: plan.kind,
-        octets,
-        start,
-        end,
-        cost: plan.cost,
-        drained_end: OutEnd::None,
-      });
-    }
-    let popped = self.first.take()?;
-    self.first = own.take_first(&mut self.rest);
-    let drained_end = if self.first.is_none() {
-      core::mem::replace(&mut self.end, OutEnd::None)
-    } else {
-      OutEnd::None
-    };
-    Some(TakenPiece {
-      kind: plan.kind,
-      octets: popped.octets,
-      start,
-      end,
-      cost: plan.cost,
-      drained_end,
-    })
-  }
-
-  /// Drops all queued items and any trailing `OutEnd::Fail` buffer, releasing the overflow table.
-  pub(crate) fn clear_all(&mut self, own: &mut Own<P>) {
-    self.first = None;
-    let rest = core::mem::replace(&mut self.rest, Table::new());
-    own.release_table(rest);
-    if let OutEnd::Fail(fail) = core::mem::replace(&mut self.end, OutEnd::None) {
-      fail.release(own);
-    }
-  }
-
-  #[cfg(any(feature = "simulation", test))]
-  pub(crate) const fn asked(&self) -> usize {
-    let end = match &self.end {
-      OutEnd::Fail(fail) => fail.asked(),
-      OutEnd::None | OutEnd::Last | OutEnd::End => 0,
-    };
-    self.rest.asked().saturating_add(end)
-  }
-
-  #[cfg(any(feature = "simulation", test))]
-  pub(crate) fn is_completely_empty(&self) -> bool {
-    self.first.is_none() && self.rest.is_empty() && matches!(self.end, OutEnd::None)
-  }
-
-  #[cfg(any(feature = "simulation", test))]
-  pub(crate) fn check(&self) -> Result<(), crate::connection::Broken> {
-    if self.first.is_none() && !self.rest.is_empty() {
-      return Err(crate::connection::Broken::new(
-        "an empty queue head has no overflow items behind it",
-      ));
-    }
-    if self.first.is_none() && !matches!(self.end, OutEnd::None) {
-      return Err(crate::connection::Broken::new(
-        "an empty queue holds no trailing end mark",
-      ));
-    }
-    Ok(())
-  }
-
-  #[cfg(any(feature = "simulation", test))]
-  pub(crate) fn digest(&self, digest: &mut crate::connection::simulation::Digest) {
-    let count = usize::from(self.first.is_some()).saturating_add(self.rest.len());
-    digest.size(count);
-    if let Some(first) = &self.first {
-      digest.octets(first.octets.as_ref());
-      digest.size(first.sent);
-    }
-    for item in self.rest.iter() {
-      digest.octets(item.octets.as_ref());
-      digest.size(item.sent);
-    }
-    match &self.end {
-      OutEnd::None => digest.number(0),
-      OutEnd::Last => digest.number(1),
-      OutEnd::End => digest.number(2),
-      OutEnd::Fail(fail) => {
-        digest.number(3);
-        fail.digest(digest);
-      }
-    }
-  }
-}
-
-/// What the least frame costs that an item can go on with of which `rest` octets have not gone: all of
-/// them, or a piece that is not too small.
-pub(crate) fn need_of(rest: usize) -> u32 {
-  u32::try_from(rest.min(LEAST_PIECE))
-    .unwrap_or(u32::MAX)
-    .saturating_add(FRAME_OVERHEAD)
-}
-
-/// With so much room a frame of any item can go: the whole rest of it, or a piece that is not too
-/// small.
-pub(crate) const NEED_OF_ANY: u32 = LEAST_PIECE as u32 + FRAME_OVERHEAD;
-
 /// Whether the call with this number still has this place.
 fn is_here<P: Parts>(slots: &[SlotEntry<P>], number: Number, idx: u32) -> bool {
   matches!(slots.get(idx as usize), Some(SlotEntry::Used(slot)) if slot.number == number)
@@ -492,6 +304,14 @@ impl CallState {
     matches!(
       self,
       Self::Asker(Asker::Over) | Self::Answerer(Answerer::Over)
+    )
+  }
+
+  /// Whether items of the peer are still taken.
+  pub(crate) const fn hears(self) -> bool {
+    matches!(
+      self,
+      Self::Asker(Asker::Asking | Asker::Waiting) | Self::Answerer(Answerer::Asked)
     )
   }
 }
@@ -524,13 +344,19 @@ pub(crate) struct Slot<P: Parts> {
   pub(crate) has_in_turns: bool,
   /// Whether it counts among the calls that are ready.
   is_ready: bool,
+  /// The program was told `Full`, since of this call alone so much waits.
+  wants_again: bool,
 
   /// Remaining send room of this call (from peer's `HELLO` + incoming `ROOM`).
   pub(crate) send_room: u32,
-  /// Remaining receive room of this call (from our `HELLO`).
-  pub(crate) recv_room: u32,
+  /// The room of this call towards this side (from our `HELLO`). It is closed as soon as the last
+  /// frame of the peer has begun to come, or nothing of it is taken any more.
+  pub(crate) window: Window,
   /// Call deadline, if any.
   pub(crate) deadline: Option<P::Instant>,
+  /// When the last frame of an item went, or when the item in front was given. `None`: none is there,
+  /// or there was room for it then.
+  pub(crate) waits_since: Option<P::Instant>,
 
   /// Server: kept `OPEN` head until `begin`, `give`, or `Over`.
   pub(crate) kept_head: Option<Octets<P>>,
@@ -546,21 +372,46 @@ pub(crate) struct Slot<P: Parts> {
   pub(crate) enough_code: Option<Code>,
   pub(crate) stopped_code: Option<Code>,
 
-  /// Intrusive list links for `small_list` and `event_list`.
-  small_prev: u32,
-  small_next: u32,
-  in_small: bool,
-  event_prev: u32,
-  event_next: u32,
-  in_events: bool,
+  in_small: Link,
+  in_events: Link,
+  in_untimed: Link,
+  in_again: Link,
 
   pub(crate) line: Line<P>,
   pub(crate) out: OutQueue<P>,
 }
 
 impl<P: Parts> Slot<P> {
+  /// How many octets of the peer this call keeps in memory: its items, and its head.
+  fn kept(&self) -> usize {
+    let head = self
+      .kept_head
+      .as_ref()
+      .map_or(0, |head| head.as_ref().len());
+    self.line.octets().saturating_add(head)
+  }
+
+  const fn link(&self, row: Row) -> &Link {
+    match row {
+      Row::Small => &self.in_small,
+      Row::Events => &self.in_events,
+      Row::Untimed => &self.in_untimed,
+      Row::Again => &self.in_again,
+    }
+  }
+
+  const fn link_mut(&mut self, row: Row) -> &mut Link {
+    match row {
+      Row::Small => &mut self.in_small,
+      Row::Events => &mut self.in_events,
+      Row::Untimed => &mut self.in_untimed,
+      Row::Again => &mut self.in_again,
+    }
+  }
+
   pub(crate) const fn owes_any(&self) -> bool {
     self.owes_open.is_some()
+      || self.window.is_due()
       || self.owes_stop.is_some()
       || self.owes_end
       || self.owes_fail.is_some()
@@ -569,6 +420,22 @@ impl<P: Parts> Slot<P> {
   /// What the next frame of an item costs at least, when this call has one and room of its own for it.
   pub(crate) fn need(&self) -> Option<u32> {
     self.out.need().filter(|need| *need <= self.send_room)
+  }
+
+  /// Since when this call has an item of which nothing could go for want of room, where it has no time
+  /// of its own. `short_since`: since when the connection has no room for any.
+  pub(crate) fn starves_since(&self, short_since: Option<P::Instant>) -> Option<P::Instant> {
+    if self.deadline.is_some()
+      || self.out.is_empty()
+      || self.owes_open.is_some()
+      || self.in_untimed.is_in
+    {
+      return None;
+    }
+    if self.need().is_none() {
+      return self.waits_since;
+    }
+    short_since.map(|short| self.waits_since.map_or(short, |since| since.max(short)))
   }
 
   /// Whether such a frame can go as soon as the connection has room: nothing of this call has to go in
@@ -622,31 +489,42 @@ pub(crate) struct CallTable<P: Parts> {
   by_number: Table<(Number, u32)>,
   /// How many calls can write a frame of an item as soon as the connection has room for one.
   ready_count: usize,
+  /// How many octets of the peer all calls keep together.
+  octets: usize,
+  /// What the queues of all calls count together.
+  waiting: u64,
+  /// So much may wait of one call, and so much of all, before the program is told `Full`.
+  most_of_one: u64,
+  most_of_all: u64,
   free_head: u32,
   active_count: usize,
   open_count: usize,
   running_handlers: usize,
-  small_head: u32,
-  small_tail: u32,
-  event_head: u32,
-  event_tail: u32,
+  small: Ends,
+  events: Ends,
+  untimed: Ends,
+  again: Ends,
 }
 
 impl<P: Parts> CallTable<P> {
-  pub(crate) const fn new() -> Self {
+  pub(crate) fn new(limits: &Limits) -> Self {
     Self {
       slots: Vec::new(),
       slots_asked: 0,
       by_number: Table::new(),
       ready_count: 0,
+      octets: 0,
+      waiting: 0,
+      most_of_one: u64::from(limits.given),
+      most_of_all: u64::from(limits.given_of_all),
       free_head: NONE,
       active_count: 0,
       open_count: 0,
       running_handlers: 0,
-      small_head: NONE,
-      small_tail: NONE,
-      event_head: NONE,
-      event_tail: NONE,
+      small: Ends::EMPTY,
+      events: Ends::EMPTY,
+      untimed: Ends::EMPTY,
+      again: Ends::EMPTY,
     }
   }
 
@@ -660,6 +538,11 @@ impl<P: Parts> CallTable<P> {
 
   pub(crate) const fn running_handlers(&self) -> usize {
     self.running_handlers
+  }
+
+  /// How many octets of the peer all calls keep in memory.
+  pub(crate) const fn octets(&self) -> usize {
+    self.octets
   }
 
   /// So many of the octets that are out are the storage of this table. It stays when calls have gone,
@@ -695,6 +578,39 @@ impl<P: Parts> CallTable<P> {
       SlotEntry::Used(slot) => Some(slot),
       SlotEntry::Free { .. } => None,
     }
+  }
+
+  /// Every change of what a call keeps of the peer goes through here: the sum of all calls changes
+  /// together with the part that this one has in it.
+  pub(crate) fn change_kept<T>(
+    &mut self,
+    idx: usize,
+    how: impl FnOnce(&mut Slot<P>) -> T,
+  ) -> Option<T> {
+    let slot = self.slot_mut(idx)?;
+    let had = slot.kept();
+    let done = how(slot);
+    let has = slot.kept();
+    self.octets = self.octets.saturating_sub(had).saturating_add(has);
+    Some(done)
+  }
+
+  /// Every change of what a call has in its queue goes through here, in the same way. Whoever waits for
+  /// less is told.
+  pub(crate) fn change_waiting<T>(
+    &mut self,
+    idx: usize,
+    how: impl FnOnce(&mut Slot<P>) -> T,
+  ) -> Option<T> {
+    let slot = self.slot_mut(idx)?;
+    let had = slot.out.waiting();
+    let done = how(slot);
+    let has = slot.out.waiting();
+    self.waiting = self.waiting.saturating_sub(had).saturating_add(has);
+    if has < had {
+      self.tell_again(idx);
+    }
+    Some(done)
   }
 
   pub(crate) fn call_at(&self, idx: usize) -> Option<Call> {
@@ -786,9 +702,11 @@ impl<P: Parts> CallTable<P> {
       has_answer: false,
       has_in_turns: false,
       is_ready: false,
+      wants_again: false,
       send_room: new.send_room,
-      recv_room: new.recv_room,
+      window: Window::new(new.recv_room),
       deadline: new.deadline,
+      waits_since: None,
       kept_head: new.kept_head,
       owes_open: new.owes_open,
       owes_stop: None,
@@ -797,16 +715,15 @@ impl<P: Parts> CallTable<P> {
       events: 0,
       enough_code: None,
       stopped_code: None,
-      small_prev: NONE,
-      small_next: NONE,
-      in_small: false,
-      event_prev: NONE,
-      event_next: NONE,
-      in_events: false,
+      in_small: Link::OUT,
+      in_events: Link::OUT,
+      in_untimed: Link::OUT,
+      in_again: Link::OUT,
       line: Line::new(),
       out: OutQueue::new(),
     };
 
+    let keeps = slot.kept();
     let idx = if self.free_head != NONE {
       let idx = self.free_head as usize;
       if let Some(SlotEntry::Free { next_free }) = self.slots.get(idx) {
@@ -825,17 +742,19 @@ impl<P: Parts> CallTable<P> {
     let idx_u32 = u32::try_from(idx).unwrap_or(NONE);
     self.by_number.push((number, idx_u32));
 
+    self.octets = self.octets.saturating_add(keeps);
     self.active_count = self.active_count.saturating_add(1);
     if is_open {
       self.open_count = self.open_count.saturating_add(1);
     }
     if has_open_frame {
-      self.enqueue_small(idx);
+      self.enter(Row::Small, idx);
     }
     Ok((idx, Call::new(number, idx_u32)))
   }
 
-  /// Moves a slot's state and updates `open_count`.
+  /// Moves a slot's state and updates `open_count`. Where nothing of the peer is taken any more, the
+  /// room of the call ends.
   pub(crate) fn set_state(&mut self, idx: usize, next: CallState) {
     let Some(slot) = self.slot_mut(idx) else {
       return;
@@ -847,6 +766,31 @@ impl<P: Parts> CallTable<P> {
       self.open_count = self.open_count.saturating_sub(1);
     } else if !was_open && now_open {
       self.open_count = self.open_count.saturating_add(1);
+    }
+    if !next.hears() {
+      self.close_window(idx);
+    }
+  }
+
+  /// The peer needs no more room for this call. A `ROOM` that waits has no use.
+  pub(crate) fn close_window(&mut self, idx: usize) {
+    if let Some(slot) = self.slot_mut(idx) {
+      let was_due = slot.window.is_due();
+      slot.window.close();
+      if was_due {
+        self.sync_small(idx);
+      }
+    }
+  }
+
+  /// What frames of this call have cost is free again.
+  pub(crate) fn give_room_back(&mut self, idx: usize, cost: u32) {
+    if cost > 0
+      && self
+        .slot_mut(idx)
+        .is_some_and(|slot| slot.window.back(cost))
+    {
+      self.sync_small(idx);
     }
   }
 
@@ -892,72 +836,208 @@ impl<P: Parts> CallTable<P> {
     }
   }
 
-  // ---- intrusive small-frame list
+  // ---- the rows
 
-  pub(crate) fn first_small(&self) -> Option<usize> {
-    (self.small_head != NONE).then_some(self.small_head as usize)
+  const fn ends(&self, row: Row) -> &Ends {
+    match row {
+      Row::Small => &self.small,
+      Row::Events => &self.events,
+      Row::Untimed => &self.untimed,
+      Row::Again => &self.again,
+    }
   }
 
-  pub(crate) fn enqueue_small(&mut self, idx: usize) {
-    let Ok(idx_u32) = u32::try_from(idx) else {
+  const fn ends_mut(&mut self, row: Row) -> &mut Ends {
+    match row {
+      Row::Small => &mut self.small,
+      Row::Events => &mut self.events,
+      Row::Untimed => &mut self.untimed,
+      Row::Again => &mut self.again,
+    }
+  }
+
+  const fn first_in(&self, row: Row) -> Option<usize> {
+    let head = self.ends(row).head;
+    if head == NONE {
+      None
+    } else {
+      Some(head as usize)
+    }
+  }
+
+  /// A call stands at the end of a row from here on, unless it stands there already.
+  fn enter(&mut self, row: Row, idx: usize) {
+    let Ok(place) = u32::try_from(idx) else {
       return;
     };
-    let tail = self.small_tail;
+    let tail = self.ends(row).tail;
+    let Some(link) = self.slot_mut(idx).map(|slot| slot.link_mut(row)) else {
+      return;
+    };
+    if link.is_in {
+      return;
+    }
+    *link = Link {
+      prev: tail,
+      next: NONE,
+      is_in: true,
+    };
+    if tail == NONE {
+      self.ends_mut(row).head = place;
+    } else if let Some(prev) = self.slot_mut(tail as usize) {
+      prev.link_mut(row).next = place;
+    }
+    self.ends_mut(row).tail = place;
+  }
+
+  /// It stands there no more, wherever it stood.
+  #[inline]
+  fn leave(&mut self, row: Row, idx: usize) {
+    if self.slot(idx).is_some_and(|slot| slot.link(row).is_in) {
+      self.unlink(row, idx);
+    }
+  }
+
+  fn unlink(&mut self, row: Row, idx: usize) {
     let Some(slot) = self.slot_mut(idx) else {
       return;
     };
-    if slot.in_small {
-      return;
-    }
-    slot.small_prev = tail;
-    slot.small_next = NONE;
-    slot.in_small = true;
-    if tail == NONE {
-      self.small_head = idx_u32;
-    } else if let Some(prev) = self.slot_mut(tail as usize) {
-      prev.small_next = idx_u32;
-    }
-    self.small_tail = idx_u32;
-  }
-
-  pub(crate) fn dequeue_small(&mut self, idx: usize) {
-    let (prev, next) = {
-      let Some(slot) = self.slot_mut(idx) else {
-        return;
-      };
-      if !slot.in_small {
-        return;
-      }
-      let prev = slot.small_prev;
-      let next = slot.small_next;
-      slot.small_prev = NONE;
-      slot.small_next = NONE;
-      slot.in_small = false;
-      (prev, next)
-    };
+    let Link { prev, next, .. } = *slot.link(row);
+    *slot.link_mut(row) = Link::OUT;
     if prev == NONE {
-      self.small_head = next;
-    } else if let Some(p) = self.slot_mut(prev as usize) {
-      p.small_next = next;
+      self.ends_mut(row).head = next;
+    } else if let Some(prev) = self.slot_mut(prev as usize) {
+      prev.link_mut(row).next = next;
     }
     if next == NONE {
-      self.small_tail = prev;
-    } else if let Some(n) = self.slot_mut(next as usize) {
-      n.small_prev = prev;
+      self.ends_mut(row).tail = prev;
+    } else if let Some(next) = self.slot_mut(next as usize) {
+      next.link_mut(row).prev = prev;
     }
   }
 
-  /// Syncs a slot's presence in `small_list` with whether it currently owes any small frame.
+  // ---- small frames
+
+  pub(crate) const fn first_small(&self) -> Option<usize> {
+    self.first_in(Row::Small)
+  }
+
+  /// A call stands in the row of those that owe a small frame when it owes one, and only then.
   pub(crate) fn sync_small(&mut self, idx: usize) {
     let owes = self.slot(idx).is_some_and(Slot::owes_any);
     if owes {
-      self.enqueue_small(idx);
+      self.enter(Row::Small, idx);
     } else {
-      self.dequeue_small(idx);
+      self.leave(Row::Small, idx);
     }
   }
 
-  // ---- intrusive event list
+  // ---- who waits for room
+
+  /// The item in front waits from a moment on that is not known yet.
+  pub(crate) fn waits_untimed(&mut self, idx: usize) {
+    self.enter(Row::Untimed, idx);
+  }
+
+  /// What is left of the items waits from `now` on.
+  pub(crate) fn waits_from(&mut self, idx: usize, now: P::Instant) {
+    if let Some(slot) = self.slot_mut(idx) {
+      slot.waits_since = (!slot.out.is_empty()).then_some(now);
+      self.leave(Row::Untimed, idx);
+    }
+  }
+
+  pub(crate) const fn first_untimed(&self) -> Option<usize> {
+    self.first_in(Row::Untimed)
+  }
+
+  // ---- who was told `Full`
+
+  #[cfg(test)]
+  pub(crate) const fn waiting(&self) -> u64 {
+    self.waiting
+  }
+
+  /// Whether so much of all calls waits that nothing more is taken.
+  pub(crate) const fn is_full(&self) -> bool {
+    self.waiting >= self.most_of_all
+  }
+
+  /// Whether the sum has come down to three quarters of `given_of_all`, waking every call waiting
+  /// for it. The threshold is at least 1 so a limit of 1 still wakes at 0.
+  const fn sum_wakes_all(&self) -> bool {
+    let below = self.most_of_all.saturating_sub(self.most_of_all >> 2);
+    self.waiting < if below == 0 { 1 } else { below }
+  }
+
+  /// Whether no item is taken now for this call. Its program is told then when one is.
+  ///
+  /// A call of which nothing waits may always give one item, whatever the sum of all calls is;
+  /// the sum decides about the second one.
+  pub(crate) fn is_full_for(&mut self, idx: usize) -> bool {
+    let (is_full, most) = (self.is_full(), self.most_of_one);
+    let Some(slot) = self.slot_mut(idx) else {
+      return false;
+    };
+    let is_full_alone = slot.out.waiting() >= most;
+    if slot.out.is_empty() || !is_full_alone && !is_full {
+      return false;
+    }
+    self.forget_again(idx);
+    self.wants_again(idx, is_full_alone);
+    true
+  }
+
+  fn wants_again(&mut self, idx: usize, alone: bool) {
+    if alone {
+      if let Some(slot) = self.slot_mut(idx) {
+        slot.wants_again = true;
+      }
+    } else {
+      self.enter(Row::Again, idx);
+    }
+  }
+
+  /// Less waits of this call than before, and less of all: everybody is told who waited for that.
+  fn tell_again(&mut self, idx: usize) {
+    let most = self.most_of_one;
+    if let Some(slot) = self.slot_mut(idx)
+      && slot.wants_again
+      && slot.out.waiting() < most
+    {
+      slot.wants_again = false;
+      self.enter(Row::Again, idx);
+    }
+    // It may give one again when its own queue is empty, whatever all the others have.
+    if let Some(slot) = self.slot(idx)
+      && slot.in_again.is_in
+      && slot.out.is_empty()
+    {
+      self.leave(Row::Again, idx);
+      self.raise_event(idx, EVT_AGAIN);
+    }
+    // All are told together, so not before a quarter of the sum has gone.
+    while self.sum_wakes_all()
+      && let Some(idx) = self.first_in(Row::Again)
+    {
+      self.leave(Row::Again, idx);
+      self.raise_event(idx, EVT_AGAIN);
+    }
+  }
+
+  /// Its program does not wait any more: it has given an item, or nothing more will go.
+  pub(crate) fn forget_again(&mut self, idx: usize) {
+    if let Some(slot) = self.slot_mut(idx) {
+      slot.wants_again = false;
+      let is_told = slot.events & EVT_AGAIN != 0;
+      self.leave(Row::Again, idx);
+      if is_told {
+        self.withdraw_event(idx, EVT_AGAIN);
+      }
+    }
+  }
+
+  // ---- events
 
   pub(crate) fn raise_event(&mut self, idx: usize, bit: u8) {
     let Some(slot) = self.slot_mut(idx) else {
@@ -967,7 +1047,7 @@ impl<P: Parts> CallTable<P> {
       return;
     }
     slot.events |= bit;
-    self.enqueue_event(idx);
+    self.enter(Row::Events, idx);
   }
 
   /// Takes back an event that was not given out. Says whether it was there.
@@ -978,7 +1058,7 @@ impl<P: Parts> CallTable<P> {
     let was_there = slot.events & bit != 0;
     slot.events &= !bit;
     if slot.events == 0 {
-      self.dequeue_event(idx);
+      self.leave(Row::Events, idx);
     }
     was_there
   }
@@ -989,69 +1069,19 @@ impl<P: Parts> CallTable<P> {
       slot.enough_code = None;
       slot.stopped_code = None;
     }
-    self.dequeue_event(idx);
-  }
-
-  fn enqueue_event(&mut self, idx: usize) {
-    let Ok(idx_u32) = u32::try_from(idx) else {
-      return;
-    };
-    let tail = self.event_tail;
-    let Some(slot) = self.slot_mut(idx) else {
-      return;
-    };
-    if slot.in_events {
-      return;
-    }
-    slot.event_prev = tail;
-    slot.event_next = NONE;
-    slot.in_events = true;
-    if tail == NONE {
-      self.event_head = idx_u32;
-    } else if let Some(prev) = self.slot_mut(tail as usize) {
-      prev.event_next = idx_u32;
-    }
-    self.event_tail = idx_u32;
-  }
-
-  fn dequeue_event(&mut self, idx: usize) {
-    let (prev, next) = {
-      let Some(slot) = self.slot_mut(idx) else {
-        return;
-      };
-      if !slot.in_events {
-        return;
-      }
-      let prev = slot.event_prev;
-      let next = slot.event_next;
-      slot.event_prev = NONE;
-      slot.event_next = NONE;
-      slot.in_events = false;
-      (prev, next)
-    };
-    if prev == NONE {
-      self.event_head = next;
-    } else if let Some(p) = self.slot_mut(prev as usize) {
-      p.event_next = next;
-    }
-    if next == NONE {
-      self.event_tail = prev;
-    } else if let Some(n) = self.slot_mut(next as usize) {
-      n.event_prev = prev;
-    }
+    self.leave(Row::Events, idx);
   }
 
   /// Pops the next call event in FIFO-call, fixed-bit order, returning `(slot_idx, Event)`.
   pub(crate) fn poll_event(&mut self) -> Option<(usize, Event)> {
-    while self.event_head != NONE {
-      let idx = self.event_head as usize;
+    while let Some(idx) = self.first_in(Row::Events) {
       let Some(call) = self.call_at(idx) else {
-        self.dequeue_event(idx);
+        self.leave(Row::Events, idx);
         continue;
       };
       let (event, empty) = {
         let Some(slot) = self.slot_mut(idx) else {
-          self.dequeue_event(idx);
+          self.leave(Row::Events, idx);
           continue;
         };
         let event = if slot.events & EVT_OPENED != 0 {
@@ -1078,7 +1108,7 @@ impl<P: Parts> CallTable<P> {
         (event, slot.events == 0)
       };
       if empty {
-        self.dequeue_event(idx);
+        self.leave(Row::Events, idx);
       }
       if let Some(event) = event {
         return Some((idx, event));
@@ -1095,8 +1125,10 @@ impl<P: Parts> CallTable<P> {
     let Some(call) = self.call_at(idx) else {
       return false;
     };
-    self.dequeue_small(idx);
-    self.dequeue_event(idx);
+    self.leave(Row::Small, idx);
+    self.leave(Row::Events, idx);
+    self.leave(Row::Untimed, idx);
+    self.forget_again(idx);
 
     if let Some(slot) = self.slot_mut(idx)
       && core::mem::take(&mut slot.has_in_turns)
@@ -1104,12 +1136,12 @@ impl<P: Parts> CallTable<P> {
       own.turns().leave(crate::Sender::Call(call));
     }
     self.sync_ready(idx);
-    if let Some(slot) = self.slot_mut(idx) {
+    self.change_kept(idx, |slot| {
       slot.clear_owed(own);
       slot.kept_head = None;
       slot.line.clear_all(own);
-      slot.out.clear_all(own);
-    }
+    });
+    self.change_waiting(idx, |slot| slot.out.clear_all(own));
 
     let (was_open, was_running) = self.slot(idx).map_or((false, false), |slot| {
       (!slot.state.is_over(), slot.handler_runs)
@@ -1165,6 +1197,10 @@ impl<P: Parts> CallTable<P> {
     let mut small_marked = 0usize;
     let mut event_marked = 0usize;
     let mut ready_marked = 0usize;
+    let mut untimed_marked = 0usize;
+    let mut again_marked = 0usize;
+    let mut waiting = 0u64;
+    let mut octets = 0usize;
 
     for (idx, entry) in self.slots.iter().enumerate() {
       let SlotEntry::Used(slot) = entry else {
@@ -1177,18 +1213,40 @@ impl<P: Parts> CallTable<P> {
       if slot.handler_runs {
         running = running.saturating_add(1);
       }
-      if slot.in_small {
+      if slot.in_small.is_in {
         small_marked = small_marked.saturating_add(1);
       }
-      if slot.in_events {
+      if slot.in_events.is_in {
         event_marked = event_marked.saturating_add(1);
       }
-      if slot.in_small != slot.owes_any() {
+      untimed_marked = untimed_marked.saturating_add(usize::from(slot.in_untimed.is_in));
+      if slot.in_untimed.is_in && slot.out.is_empty() {
+        return Err(crate::connection::Broken::new(
+          "nobody waits for room who has no item",
+        ));
+      }
+      again_marked = again_marked.saturating_add(usize::from(slot.in_again.is_in));
+      waiting = waiting.saturating_add(slot.out.waiting());
+      octets = octets.saturating_add(slot.kept());
+      let waits = slot.wants_again || slot.in_again.is_in;
+      if waits && (slot.send_closed || slot.events & EVT_AGAIN != 0) {
+        return Err(crate::connection::Broken::new(
+          "nobody waits to give who has given all, or who was told that he may",
+        ));
+      }
+      if slot.wants_again && slot.out.waiting() < self.most_of_one
+        || slot.in_again.is_in && (slot.out.is_empty() || self.sum_wakes_all())
+      {
+        return Err(crate::connection::Broken::new(
+          "nobody waits to give where an item would be taken",
+        ));
+      }
+      if slot.in_small.is_in != slot.owes_any() {
         return Err(crate::connection::Broken::new(
           "every call in the small-frame row owes a small frame, and vice versa",
         ));
       }
-      if slot.in_events != (slot.events != 0) {
+      if slot.in_events.is_in != (slot.events != 0) {
         return Err(crate::connection::Broken::new(
           "every call in the event row has an event, and vice versa",
         ));
@@ -1222,6 +1280,20 @@ impl<P: Parts> CallTable<P> {
       if slot.over_called && slot.events != 0 {
         return Err(crate::connection::Broken::new(
           "behind over no event waits for a call",
+        ));
+      }
+      let is_closed = slot.window.is_closed();
+      if !is_closed && !slot.window.adds_up(slot.line.held()) {
+        return Err(crate::connection::Broken::new(
+          "the room of a call that is counted is the room that is held",
+        ));
+      }
+      let hears = slot.state.hears() && !slot.over_called;
+      // Of the last frame the head is there, and not yet all.
+      let is_last = is_closed && slot.line.is_growing();
+      if hears == is_closed && !is_last {
+        return Err(crate::connection::Broken::new(
+          "a call has room as long as items of it are taken, and no longer",
         ));
       }
       slot.line.check()?;
@@ -1282,48 +1354,49 @@ impl<P: Parts> CallTable<P> {
       ));
     }
 
-    self.check_list(self.small_head, self.small_tail, small_marked, true)?;
-    self.check_list(self.event_head, self.event_tail, event_marked, false)?;
-    Ok(())
+    if octets != self.octets {
+      return Err(crate::connection::Broken::new(
+        "what all calls keep together is what each of them keeps",
+      ));
+    }
+    if waiting != self.waiting {
+      return Err(crate::connection::Broken::new(
+        "what all queues count together is what each of them counts",
+      ));
+    }
+    self.check_row(Row::Untimed, untimed_marked)?;
+    self.check_row(Row::Again, again_marked)?;
+    self.check_row(Row::Small, small_marked)?;
+    self.check_row(Row::Events, event_marked)
   }
 
   #[cfg(any(feature = "simulation", test))]
-  fn check_list(
-    &self,
-    head: u32,
-    tail: u32,
-    expected: usize,
-    is_small: bool,
-  ) -> Result<(), crate::connection::Broken> {
-    let mut cur = head;
+  fn check_row(&self, row: Row, expected: usize) -> Result<(), crate::connection::Broken> {
+    let mut cur = self.ends(row).head;
     let mut prev = NONE;
     let mut count = 0usize;
     while cur != NONE {
       if count > expected {
-        return Err(crate::connection::Broken::new("intrusive list has a cycle"));
+        return Err(crate::connection::Broken::new("a row has no cycle"));
       }
       let Some(slot) = self.slot(cur as usize) else {
         return Err(crate::connection::Broken::new(
-          "intrusive list points to a freed slot",
+          "no row leads to a place that is free",
         ));
       };
-      let (in_list, s_prev, s_next) = if is_small {
-        (slot.in_small, slot.small_prev, slot.small_next)
-      } else {
-        (slot.in_events, slot.event_prev, slot.event_next)
-      };
-      if !in_list || s_prev != prev {
+      let link = slot.link(row);
+      if !link.is_in || link.prev != prev {
         return Err(crate::connection::Broken::new(
-          "intrusive list links are consistent",
+          "the links of a row lead back as they lead on",
         ));
       }
       prev = cur;
-      cur = s_next;
+      cur = link.next;
       count = count.saturating_add(1);
     }
-    if prev != tail || count != expected {
+    if prev != self.ends(row).tail || count != expected {
       return Err(crate::connection::Broken::new(
-        "intrusive list tail and length match marked slots",
+        "a row ends with its last call, and holds all that are marked",
       ));
     }
     Ok(())
@@ -1360,9 +1433,11 @@ impl<P: Parts> CallTable<P> {
       digest.flag(slot.opened_given);
       digest.flag(slot.has_answer);
       digest.flag(slot.has_in_turns);
+      digest.flag(slot.wants_again);
       digest.number(u64::from(slot.send_room));
-      digest.number(u64::from(slot.recv_room));
+      slot.window.digest(digest);
       digest.moment(began, slot.deadline);
+      digest.moment(began, slot.waits_since);
       digest.octets(slot.kept_head.as_ref().map_or(&[], AsRef::as_ref));
       digest.octets(slot.owes_open.as_ref().map_or(&[], AsRef::as_ref));
       digest.code(slot.owes_stop);
@@ -1378,26 +1453,15 @@ impl<P: Parts> CallTable<P> {
       slot.out.digest(digest);
     }
 
-    // Small-frame and event list orders, by call number (not by slot index).
-    let mut cur = self.small_head;
-    while cur != NONE {
-      if let Some(slot) = self.slot(cur as usize) {
+    // By the numbers of the calls: which place one has depends on the machine.
+    for row in [Row::Small, Row::Events, Row::Untimed, Row::Again] {
+      let mut cur = self.first_in(row);
+      while let Some(slot) = cur.and_then(|idx| self.slot(idx)) {
         digest.number(slot.number.get());
-        cur = slot.small_next;
-      } else {
-        break;
+        let next = slot.link(row).next;
+        cur = (next != NONE).then_some(next as usize);
       }
+      digest.number(0);
     }
-    digest.number(0);
-    let mut cur = self.event_head;
-    while cur != NONE {
-      if let Some(slot) = self.slot(cur as usize) {
-        digest.number(slot.number.get());
-        cur = slot.event_next;
-      } else {
-        break;
-      }
-    }
-    digest.number(0);
   }
 }

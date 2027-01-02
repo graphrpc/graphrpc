@@ -15,6 +15,8 @@ mod edges;
 mod leaving;
 mod life;
 mod memory;
+mod room;
+mod room_runs;
 mod seeds;
 
 use core::time::Duration;
