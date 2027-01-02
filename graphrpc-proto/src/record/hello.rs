@@ -127,13 +127,15 @@ impl<'a> Hello<'a> {
   /// Wire version spoken by this codec (`1`).
   pub const VERSION: u32 = 1;
 
-  /// Reads a `HELLO` body sent by `from`.
+  /// Reads a `HELLO` body sent by `from`, validating record syntax before reporting unknown
+  /// mandatory words, and reporting unknown mandatory words before side or minimum-rule errors.
   ///
   /// # Errors
   ///
   /// - [`RecordError::Version`] if the leading version varint is valid and not `1`.
   /// - [`RecordError::Protocol`] if the body is malformed or breaks side/minimum rules.
-  /// - [`RecordError::UnknownWord`] if an unknown tag below `64` appears in an otherwise valid body.
+  /// - [`RecordError::UnknownWord`] if an unknown tag below `64` appears in a syntactically valid
+  ///   body.
   pub fn read(body: &'a [u8], from: Side) -> Result<Self, RecordError> {
     let (version, ver_len) = decode_u32_exact(body)?;
     if version != Self::VERSION {
