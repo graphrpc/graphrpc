@@ -494,14 +494,17 @@ pub struct Step<'a> {
 }
 
 impl<'a> Step<'a> {
-  /// Reads a [`Step`] body along with all of its [`Hole`] records.
+  /// Reads a [`Step`] body along with all of its [`Hole`] records, validating all holes and paths
+  /// before reporting unknown mandatory words, and reporting unknown mandatory words before
+  /// missing-word errors.
   ///
   /// When reporting [`RecordError::UnknownWord`], `step` is left `None`.
   ///
   /// # Errors
   ///
   /// - [`RecordError::Protocol`] if the step or any hole/path is malformed or lacks required words.
-  /// - [`RecordError::UnknownWord`] if an unknown tag `< 64` appears in the step or a hole.
+  /// - [`RecordError::UnknownWord`] if an unknown tag `< 64` appears in the step or a hole (the
+  ///   step before its holes, earlier holes before later ones).
   pub fn read(body: &'a [u8]) -> Result<Self, RecordError> {
     let parts = Self::read_parts(body, None)?;
     if let Some(loc) = parts.unknown {
@@ -621,13 +624,15 @@ pub struct Hole<'a> {
 }
 
 impl<'a> Hole<'a> {
-  /// Reads a [`Hole`] body and validates both [`Path`] fields.
+  /// Reads a [`Hole`] body and validates both [`Path`] fields before reporting unknown mandatory
+  /// words, and reports unknown mandatory words before missing-field or empty-`into` errors.
   ///
   /// # Errors
   ///
   /// - [`RecordError::Protocol`] if the body or either path is malformed, any field is missing, or
   ///   `into` is empty.
-  /// - [`RecordError::UnknownWord`] if an unknown tag `< 64` appears in an otherwise valid body.
+  /// - [`RecordError::UnknownWord`] if an unknown tag `< 64` appears in a syntactically valid
+  ///   body.
   pub fn read(body: &'a [u8]) -> Result<Self, RecordError> {
     let (hole, unknown) = Self::read_parts(body)?;
     if let Some(word) = unknown {
