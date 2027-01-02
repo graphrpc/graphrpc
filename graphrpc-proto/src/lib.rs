@@ -14,6 +14,10 @@
 //! combinations build cleanly. With neither feature enabled, the crate is `no_std` without
 //! allocation. `Connection` and its parts need one of the two, and a target with atomic pointers.
 
+#![doc(
+  html_logo_url = "https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.webp",
+  html_favicon_url = "https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo_72x72.png"
+)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]

@@ -11,6 +11,10 @@
 //!
 //! It knows nothing about frame formats.
 
+#![doc(
+  html_logo_url = "https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.webp",
+  html_favicon_url = "https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo_72x72.png"
+)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
