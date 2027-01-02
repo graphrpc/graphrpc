@@ -25,4 +25,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "frame_model"
+path = "fuzz_targets/frame_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_model"
+path = "fuzz_targets/record_model.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
