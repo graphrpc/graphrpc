@@ -1,6 +1,10 @@
 <div align="center">
 
-<img alt="graphrpc" src="https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.webp" height="140">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.webp">
+  <img alt="graphrpc" src="https://raw.githubusercontent.com/graphrpc/graphrpc/main/art/logo.webp" height="140">
+</picture>
 
 <h1>graphrpc</h1>
 
